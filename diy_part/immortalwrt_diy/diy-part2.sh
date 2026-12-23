@@ -7,6 +7,10 @@ echo "=========================================="
 echo "  ImmortalWrt DIY Part2: 配置定制"
 echo "=========================================="
 
+# 本平台使用 APK。仅纠正这两个 LuCI 包已确认不合法的旧版本号。
+# 此时第三方包已就位；在 make defconfig / download 之前更新打包元数据。
+python3 "$(dirname "$0")/fix-luci-apk-versions.py" || exit 1
+
 # Go 软件包可按 go.mod 要求升级构建用工具链。
 go_package_mk=feeds/packages/lang/golang/golang-package.mk
 sed -i 's/GOTOOLCHAIN=local/GOTOOLCHAIN=auto/' "$go_package_mk" || exit 1
