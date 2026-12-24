@@ -1,0 +1,243 @@
+diff --git a/clashoo/Makefile b/clashoo/Makefile
+index 9601f03..e92af92 100644
+--- a/clashoo/Makefile
++++ b/clashoo/Makefile
+@@ -37,7 +37,6 @@ define Package/clashoo
+   CATEGORY:=Network
+   TITLE:=Clashoo (Mihomo)
+   DEPENDS:=$(GO_ARCH_DEPENDS) +ca-bundle +curl +yq +firewall4 +ucode +ucode-mod-fs +ucode-mod-uci +ip-full +coreutils-nohup +coreutils-timeout +kmod-inet-diag +kmod-nft-socket +kmod-nft-tproxy +kmod-tun +kmod-dummy +unzip
+-  PROVIDES:=mihomo clash-meta
+ endef
+ 
+ define Package/clashoo/description
+@@ -54,8 +53,6 @@ define Package/clashoo/install
+ 	$(INSTALL_DIR) $(1)/usr/libexec/clashoo
+ 	$(INSTALL_DIR) $(1)/usr/bin
+ 	mv -f $(1)/usr/bin/mihomo $(1)/usr/libexec/clashoo/mihomo-stable
+-	ln -sf /usr/libexec/clashoo/mihomo-stable $(1)/usr/bin/mihomo
+-	ln -sf /usr/libexec/clashoo/mihomo-stable $(1)/usr/bin/clash-meta
+ 
+ 	$(INSTALL_DIR) $(1)/etc/init.d
+ 	$(INSTALL_DIR) $(1)/etc/config
+@@ -84,41 +81,6 @@ define Package/clashoo/install
+ 	$(RM) $(1)/usr/share/clashoo/core_down_complete
+ endef
+ 
+-define Package/clashoo/preinst
+-#!/bin/sh
+-if [ -z "$${IPKG_INSTROOT}" ]; then
+-	save_core() {
+-		src="$$1"
+-		dst="$$2"
+-		[ -f "$$src" ] && [ ! -L "$$src" ] || return 0
+-		if [ -e "$$dst" ] || [ -L "$$dst" ]; then return 0; fi
+-		mkdir -p "$$(dirname "$$dst")" || return 1
+-		tmp="$$dst.tmp.$$$$"
+-		cp "$$src" "$$tmp" && chmod 0755 "$$tmp" && cmp -s "$$src" "$$tmp" || {
+-			rm -f "$$tmp"
+-			return 1
+-		}
+-		if command -v sha256sum >/dev/null 2>&1; then
+-			old_hash="$$(sha256sum "$$src" | awk '{print $$1}')"
+-			new_hash="$$(sha256sum "$$tmp" | awk '{print $$1}')"
+-			[ "$$old_hash" = "$$new_hash" ] || {
+-				rm -f "$$tmp"
+-				return 1
+-			}
+-		fi
+-		mv -f "$$tmp" "$$dst"
+-	}
+-	save_core /usr/bin/mihomo /usr/share/clashoo/bin/mihomo-alpha || exit 1
+-	save_core /usr/bin/mihomo-stable /usr/share/clashoo/bin/mihomo-stable || exit 1
+-	if [ -x /usr/bin/clash-meta ] && [ ! -L /usr/bin/clash-meta ] && [ ! -e /usr/share/clashoo/bin/mihomo-stable ]; then
+-		if ! /usr/bin/clash-meta -v 2>/dev/null | grep -Eiq '(alpha|beta|rc|pre|smart)'; then
+-			save_core /usr/bin/clash-meta /usr/share/clashoo/bin/mihomo-stable || exit 1
+-		fi
+-	fi
+-fi
+-exit 0
+-endef
+-
+ define Package/clashoo/postinst
+ #!/bin/sh
+ if [ -z "$${IPKG_INSTROOT}" ]; then
+@@ -126,14 +88,7 @@ if [ -z "$${IPKG_INSTROOT}" ]; then
+ 	rm -f /usr/share/clashoo/cuslist.sh /usr/share/clashoo/groups.sh /usr/share/clashoo/load_groups.sh /usr/share/clashoo/panel_diag.sh
+ 	rm -f /usr/share/clashoo/rmlist.sh /usr/share/clashoo/uplist.sh /usr/share/clashoo/rpc_restart_async.sh /usr/share/clashoo/rpc_update_china_ip_async.sh
+ 	rm -f /usr/share/clashoo/clashoo_real.txt
+-	rm -rf /usr/share/clashoo/create /www/luci-static/yacd
+-	# 旧方案把 stable 内核放在 /usr/bin/mihomo-stable，现方案改用
+-	# /usr/libexec/clashoo/mihomo-stable（随包）+ /usr/share/clashoo/bin/（自定义下载）。
+-	# preinst 已把它抄到 /usr/share/clashoo/bin/mihomo-stable，确认内容相同后才删
+-	# 旧位置；目标已有其他自定义内核时保留旧文件，避免误删。
+-	if [ -f /usr/share/clashoo/bin/mihomo-stable ] && [ -f /usr/bin/mihomo-stable ] && [ ! -L /usr/bin/mihomo-stable ] && cmp -s /usr/bin/mihomo-stable /usr/share/clashoo/bin/mihomo-stable; then
+-		rm -f /usr/bin/mihomo-stable
+-	fi
++	rm -rf /usr/share/clashoo/create
+ 	sh /usr/share/clashoo/setup/migrate_config.sh >/dev/null 2>&1 || true
+ 	sh /usr/share/clashoo/setup/detect_core_arch.sh >/dev/null 2>&1 || true
+ 	if [ "$$(uci -q get clashoo.config.enable 2>/dev/null)" = "1" ]; then
+diff --git a/clashoo/files/etc/init.d/clashoo b/clashoo/files/etc/init.d/clashoo
+index 7c75584..7d5a4b8 100755
+--- a/clashoo/files/etc/init.d/clashoo
++++ b/clashoo/files/etc/init.d/clashoo
+@@ -1,6 +1,6 @@
+ #!/bin/sh /etc/rc.common
+ USE_PROCD=1
+-EXTRA_COMMANDS="refresh_cron"
++EXTRA_COMMANDS="refresh_cron selected_mihomo_binary"
+ 
+ START=99
+ STOP=15
+@@ -194,20 +194,10 @@ cleanup_stale_core_nft() {
+ }
+ 
+ _core_candidates() {
+-	echo "/usr/share/clashoo/bin/mihomo-stable /usr/libexec/clashoo/mihomo-stable /usr/share/clashoo/bin/mihomo-alpha /usr/bin/mihomo /usr/bin/clash-meta /etc/clashoo/clash"
++	echo "/usr/share/clashoo/bin/mihomo-stable /usr/libexec/clashoo/mihomo-stable /usr/share/clashoo/bin/mihomo-alpha /etc/clashoo/clash"
+ }
+ 
+-_migrate_legacy_mihomo_stable() {
+-	local legacy=/usr/bin/clash-meta target=/usr/share/clashoo/bin/mihomo-stable version staged
+-	[ -x "$target" ] && return 0
+-	[ -x "$legacy" ] && [ ! -L "$legacy" ] || return 0
+-	version=$("$legacy" -v 2>/dev/null | head -n 1)
+-	[ -n "$version" ] || return 0
+-	echo "$version" | grep -Eiq '(alpha|beta|rc|pre|smart)' && return 0
+-	mkdir -p "$(dirname "$target")" || return 1
+-	staged="${target}.$$"
+-	cp -f "$legacy" "$staged" 2>/dev/null && chmod 0755 "$staged" && mv -f "$staged" "$target"
+-}
++selected_mihomo_binary() { _detect_selected_core; }
+ 
+ _mihomo_stable_binary() {
+ 	local bundled=/usr/libexec/clashoo/mihomo-stable manual=/usr/share/clashoo/bin/mihomo-stable bundled_ver manual_ver
+@@ -250,7 +240,7 @@ _detect_selected_core() {
+ 	selected=$(uci get clashoo.config.core 2>/dev/null)
+ 	case "$selected" in
+ 		1)
+-			for _bin in /usr/bin/smart /etc/clashoo/clash /usr/bin/clash; do
++			for _bin in /usr/share/clashoo/bin/mihomo-smart /etc/clashoo/clash; do
+ 				[ -x "$_bin" ] && echo "$_bin" && return
+ 			done
+ 			return 1
+@@ -1625,7 +1615,6 @@ _start_service_impl(){
+ 	core_only=$(uci -q get clashoo.config.core_only 2>/dev/null)
+ 
+ 	sync_legacy_core_field
+-	_migrate_legacy_mihomo_stable
+ 	CLASH="$(_detect_selected_core)"
+ 
+ 	cleanup_legacy_startup_backups
+diff --git a/clashoo/files/usr/share/clashoo/update/component_update.sh b/clashoo/files/usr/share/clashoo/update/component_update.sh
+index 44e4cbf..4629a39 100755
+--- a/clashoo/files/usr/share/clashoo/update/component_update.sh
++++ b/clashoo/files/usr/share/clashoo/update/component_update.sh
+@@ -663,8 +663,7 @@ STATUS="running"
+ log "组件更新任务启动：${COMPONENT}${VARIANT:+ ($VARIANT)}"
+ 
+ case "$COMPONENT" in
+-  clashoo) run_pkg_update clashoo ;;
+-  luci)    run_pkg_update luci ;;
++  clashoo|luci) finish 1 "请随本固件升级 Clashoo 主程序和界面，以免覆盖系统 Mihomo。内核、规则和面板可单独更新。" ;;
+   mihomo)
+     if [ "$VARIANT" = "alpha" ]; then run_core_update 3 "mihomo Alpha 版"
+     else run_core_update 2 "mihomo 稳定版"; fi ;;
+diff --git a/clashoo/files/usr/share/clashoo/update/core_download.sh b/clashoo/files/usr/share/clashoo/update/core_download.sh
+index fd9d5c4..9ecaf40 100755
+--- a/clashoo/files/usr/share/clashoo/update/core_download.sh
++++ b/clashoo/files/usr/share/clashoo/update/core_download.sh
+@@ -1162,7 +1162,7 @@ if [ "$CORETYPE" = "1" ]; then
+ 		ASSET=$(pick_mihomo_asset "vernesong/mihomo" "$TAG" "$(map_mihomo_arch "$MODELTYPE")" "smart")
+ 	fi
+ 	URL="https://github.com/vernesong/mihomo/releases/download/${TAG}/${ASSET}"
+-	TARGET="/usr/bin/smart"
++	TARGET="/usr/share/clashoo/bin/mihomo-smart"
+ 	VERSION_FILE="/usr/share/clashoo/mihomo_version"
+ 	VERSION_VALUE="smart-$(printf '%s\n' "$ASSET" | sed -n 's#^mihomo-.*-alpha-smart-\([0-9a-fA-F]\{7,\}\)\.gz$#\1#p' | head -n 1)"
+ 	[ "$VERSION_VALUE" = "smart-" ] && VERSION_VALUE="smart-${TAG}"
+diff --git a/clashoo/files/usr/share/clashoo/update/template_merge.sh b/clashoo/files/usr/share/clashoo/update/template_merge.sh
+index 63be16c..1c9d5bd 100755
+--- a/clashoo/files/usr/share/clashoo/update/template_merge.sh
++++ b/clashoo/files/usr/share/clashoo/update/template_merge.sh
+@@ -30,13 +30,7 @@ if ! command -v yq >/dev/null 2>&1; then
+ 	exit 1
+ fi
+ 
+-core_bin=""
+-for b in mihomo clash-meta clash; do
+-	if command -v "$b" >/dev/null 2>&1; then
+-		core_bin="$b"
+-		break
+-	fi
+-done
++core_bin="$(/etc/init.d/clashoo selected_mihomo_binary)" || { log "所选 Clashoo 内核未安装"; exit 1; }
+ 
+ mkdir -p "$(dirname "$OUT_FILE")" >/dev/null 2>&1
+ 
+diff --git a/luci-app-clashoo/root/usr/share/rpcd/ucode/luci.clashoo b/luci-app-clashoo/root/usr/share/rpcd/ucode/luci.clashoo
+index ab74b74..4b7e798 100755
+--- a/luci-app-clashoo/root/usr/share/rpcd/ucode/luci.clashoo
++++ b/luci-app-clashoo/root/usr/share/rpcd/ucode/luci.clashoo
+@@ -84,16 +84,12 @@ const BINARY_PATHS = [
+ '/usr/share/clashoo/bin/mihomo-stable',
+ '/usr/libexec/clashoo/mihomo-stable',
+ '/usr/share/clashoo/bin/mihomo-alpha',
+-'/usr/bin/mihomo',
+-'/usr/bin/clash-meta',
+-'/usr/bin/clash',
+ '/etc/clashoo/clash'
+ ];
+ 
+ const SMART_BINARY_PATHS = [
+-'/usr/bin/smart',
+-'/etc/clashoo/clash',
+-'/usr/bin/clash'
++'/usr/share/clashoo/bin/mihomo-smart',
++'/etc/clashoo/clash'
+ ];
+ 
+ const SINGBOX_BIN_DIR = '/usr/share/clashoo/bin';
+@@ -473,10 +469,7 @@ c.set('clashoo', 'config', 'core', legacy);
+ }
+ 
+ function has_mihomo_stable() {
+-if (selected_mihomo_stable()) return true;
+-if (system("[ -x /usr/bin/clash-meta ] && [ ! -L /usr/bin/clash-meta ]") != 0) return false;
+-let version = get_core_version('/usr/bin/clash-meta');
+-return !!version && !match(version, /(alpha|beta|rc|pre|smart)/i);
++return !!selected_mihomo_stable();
+ }
+ 
+ function core_target_error(core, dcore) {
+@@ -3214,15 +3207,9 @@ system('rm -f ' + shell_quote(tmp_tpl));
+ 	}
+ 
+ 	/* ── mihomo -t 预校验（搜所有 mihomo 变体）── */
+-	let _core_bin = '';
+-	for (let _cm in ['mihomo', 'clash-meta', 'clash']) {
+-		if (system('command -v ' + _cm + ' >/dev/null 2>&1') == 0) {
+-			_core_bin = _cm;
+-			break;
+-		}
+-	}
++	let _core_bin = find_binary_for_family('mihomo');
+ 	if (_core_bin) {
+-		let _ret = system(_core_bin + " -t -d /etc/clashoo -f " + shell_quote(out_path) + " >/dev/null 2>/tmp/clashoo_tpl_verify.txt");
++		let _ret = system(shell_quote(_core_bin) + " -t -d /etc/clashoo -f " + shell_quote(out_path) + " >/dev/null 2>/tmp/clashoo_tpl_verify.txt");
+ 		if (_ret != 0) {
+ 			let _err = trim(readfile('/tmp/clashoo_tpl_verify.txt') || '配置校验失败');
+ 			system('rm -f ' + shell_quote(out_path) + ' /tmp/clashoo_tpl_verify.txt 2>/dev/null');
+diff --git a/luci-app-fchomo/Makefile b/luci-app-fchomo/Makefile
+index 9fff124..21bf82b 100644
+--- a/luci-app-fchomo/Makefile
++++ b/luci-app-fchomo/Makefile
+@@ -33,7 +33,7 @@ define Package/luci-app-fchomo/conffiles
+ /etc/fchomo/cache.db
+ endef
+ 
+-PKG_UNPACK=$(CURDIR)/.prepare.sh $(PKG_NAME) $(CURDIR) $(PKG_BUILD_DIR)
++PKG_UNPACK=/usr/bin/python3 $(CURDIR)/prepare-assets.py $(CURDIR) $(PKG_BUILD_DIR)
+ 
+ define Package/luci-app-fchomo/postinst
+ #!/bin/sh

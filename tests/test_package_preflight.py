@@ -27,7 +27,8 @@ class ImageChecks(unittest.TestCase):
         self.assertEqual(self.run_check("manifest", a).returncode, 0)
         self.assertEqual(self.run_check("manifest", a, "--require", "luci-app-nikki").returncode, 0)
         self.assertNotEqual(self.run_check("manifest", a, "--require", "missing").returncode, 0)
-        for bad in ("docker", "dockerd", "luci-lib-docker", "luci-i18n-dockerman-zh-cn"):
+        for bad in ("docker", "dockerd", "luci-lib-docker", "luci-i18n-dockerman-zh-cn",
+                    "openclash", "luci-app-openclash", "luci-i18n-openclash-zh-cn"):
             b.write_text(f"{bad} - 1\n")
             ret = self.run_check("manifest", a, b)
             self.assertNotEqual(ret.returncode, 0)
@@ -46,6 +47,10 @@ class ImageChecks(unittest.TestCase):
                         ("make defconfig", "package-preflight.py check", "make download",
                          "Compile tools", "package-preflight.py manifest", "Upload firmware")):
             self.assertLess(workflow.index(a), workflow.index(b))
+        for proxy in ("luci-app-clashoo", "luci-app-fchomo", "luci-app-nikki", "mihomo",
+                      "clashoo", "nikki", "luci-i18n-clashoo-zh-cn", "luci-i18n-fchomo-zh-cn"):
+            self.assertEqual(sum(proxy in line.split() for line in workflow.splitlines()
+                                 if "--require " in line), 2, proxy)
         self.assertIn("docker push", workflow)  # host cache, not a target package
 
     @unittest.skipUnless(ROOT, "set OPENWRT_TEST_ROOT to exercise a real branch metadata parser and packager")
@@ -84,6 +89,9 @@ class ImageChecks(unittest.TestCase):
         meta.write_text(base + pkg("dashboard", "+ON:default-backend") + pkg("dockerd"))
         cfg.write_text(cfg.read_text() + "CONFIG_PACKAGE_dockerd=y\n")
         self.assertIn("forbidden target selection: dockerd=y", run().stderr)
+        cfg.write_text(cfg.read_text().replace("CONFIG_PACKAGE_dockerd=y",
+                                               "CONFIG_PACKAGE_luci-i18n-openclash-zh-cn=m"))
+        self.assertIn("forbidden target selection: luci-i18n-openclash-zh-cn=m", run().stderr)
 
 
 if __name__ == "__main__":

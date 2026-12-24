@@ -116,6 +116,7 @@ jobs:
           cd openwrt
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+          bash ../diy_part/mihomo/setup.sh
 
       - name: Load config & DIY Part2
         run: |
@@ -137,7 +138,7 @@ jobs:
           make defconfig
           python3 ../compile_script/package-preflight.py check \
             --intent "../${{ matrix.value.CONFIG_FILE }}" "../${{ matrix.value.SEED_CONFIG }}" \
-            --require luci-app-nikki
+            --require luci-app-nikki luci-app-clashoo luci-app-fchomo nikki clashoo mihomo luci-i18n-clashoo-zh-cn luci-i18n-fchomo-zh-cn
 
       - name: Download packages
         run: |
@@ -228,7 +229,7 @@ jobs:
             exit 1
           fi
           echo "固件目录: $FIRMWARE_DIR"
-          python3 compile_script/package-preflight.py manifest "$FIRMWARE_DIR"/*.manifest --require luci-app-nikki
+          python3 compile_script/package-preflight.py manifest "$FIRMWARE_DIR"/*.manifest --require luci-app-nikki luci-app-clashoo luci-app-fchomo nikki clashoo mihomo luci-i18n-clashoo-zh-cn luci-i18n-fchomo-zh-cn
           cd "$FIRMWARE_DIR"
           rm -rf packages
           echo "=== 最终上传文件 ==="

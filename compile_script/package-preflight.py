@@ -9,8 +9,8 @@ import sys
 # Container runtimes and kernel features can have other consumers. Remove
 # obsolete explicit selections in our seeds; do not ban them for all users.
 FORBIDDEN = {"docker", "dockerd", "docker-compose", "luci-app-docker",
-             "luci-app-dockerman", "luci-lib-docker"}
-LANG = re.compile(r"luci-i18n-(docker|dockerman)-.+")
+             "luci-app-dockerman", "luci-lib-docker", "openclash", "luci-app-openclash"}
+LANG = re.compile(r"luci-i18n-(docker|dockerman|openclash)-.+")
 LUCIPKG = re.compile(r"luci-(app|theme)-[a-z0-9][a-z0-9.+-]*")
 # Read metadata using the branch's native parser (handles multiline Config,
 # virtual Provides and the package selected by the metadata override rules).
@@ -123,7 +123,7 @@ def check_manifests(paths, required=()):
         missing = sorted(set(required) - names)
         if missing:
             raise ValueError(f"{path}: missing required packages: {', '.join(missing)}")
-        print(f"{path}: {len(names)} packages; Docker and Dockerman absent")
+        print(f"{path}: {len(names)} packages; Docker, Dockerman and OpenClash absent")
 
 
 if __name__ == "__main__":
