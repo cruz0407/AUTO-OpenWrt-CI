@@ -126,17 +126,24 @@ jobs:
           cd openwrt
           bash "../${{ matrix.value.DIY_P2 }}"
 
-      - name: Make defconfig & Download packages
-        run: |
-          cd openwrt
-          make defconfig
-          make download -j$(nproc) || make download -j1 V=s
-          find dl -size -1024c -exec rm -f {} \;
-
-      - name: DIY Part3 (编译前优化)
+      - name: DIY Part3 (final recipe changes)
         run: |
           cd openwrt
           bash "../${{ matrix.value.DIY_P3 }}"
+
+      - name: Validate image package selection before building
+        run: |
+          cd openwrt
+          make defconfig
+          python3 ../compile_script/package-preflight.py check \
+            --intent "../${{ matrix.value.CONFIG_FILE }}" "../${{ matrix.value.SEED_CONFIG }}" \
+            --require luci-app-nikki
+
+      - name: Download packages
+        run: |
+          cd openwrt
+          make download -j$(nproc) || make download -j1 V=s
+          find dl -size -1024c -exec rm -f {} \;
 
       - name: Compile tools & toolchain (base)
         run: |
@@ -221,6 +228,7 @@ jobs:
             exit 1
           fi
           echo "固件目录: $FIRMWARE_DIR"
+          python3 compile_script/package-preflight.py manifest "$FIRMWARE_DIR"/*.manifest --require luci-app-nikki
           cd "$FIRMWARE_DIR"
           rm -rf packages
           echo "=== 最终上传文件 ==="

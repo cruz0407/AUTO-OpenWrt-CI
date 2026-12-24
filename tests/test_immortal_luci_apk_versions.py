@@ -9,8 +9,6 @@ import unittest
 DIY = Path(__file__).resolve().parents[1] / 'diy_part' / 'immortalwrt_diy'
 HELPER = DIY / 'fix-luci-apk-versions.py'
 CASES = {
-    'package/custom_packages/luci-lib-docker/collections/luci-lib-docker/Makefile':
-        ('v0.3.4', '0.3.4'),
     'feeds/kenzo/luci-theme-design/Makefile': ('5.8.0-20240106', '5.8.0.20240106'),
 }
 

@@ -1,10 +1,8 @@
-"""Normalize two known bad LuCI packaging versions, not upstream source tags."""
+"""Normalize known bad LuCI packaging versions, not upstream source tags."""
 from pathlib import Path
 
 # Paths are relative to the OpenWrt build root, as used by diy-part2.sh.
 FIXES = (
-    ("package/custom_packages/luci-lib-docker/collections/luci-lib-docker/Makefile",
-     "v0.3.4", "0.3.4"),
     ("feeds/kenzo/luci-theme-design/Makefile", "5.8.0-20240106", "5.8.0.20240106"),
 )
 

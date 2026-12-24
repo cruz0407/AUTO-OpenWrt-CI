@@ -11,11 +11,3 @@ export repos=(
   "src-git ghfu https://github.com/smallprogram/luci-app-ghfu.git;main"
   "src-git lienol https://github.com/Lienol/openwrt-package"
 )
-
-# 克隆自定义软件包到 package/custom_packages/
-clone_custom_packages() {
-  mkdir -p package/custom_packages
-
-  # luci-app-dockerman 的依赖库（kenzo feed 未包含）
-  git clone https://github.com/lisaac/luci-lib-docker package/custom_packages/luci-lib-docker
-}

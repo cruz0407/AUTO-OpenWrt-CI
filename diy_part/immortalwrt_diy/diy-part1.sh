@@ -38,7 +38,4 @@ echo "=== 最终 feeds.conf.default ==="
 cat feeds.conf.default
 echo "=========================================="
 
-# 克隆自定义包
-clone_custom_packages
-
 echo "DIY Part1 完成！"
