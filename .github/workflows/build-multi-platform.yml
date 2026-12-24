@@ -223,7 +223,10 @@ jobs:
           cd openwrt
           echo "$(nproc) thread build — ${{ matrix.value.RELEASE_PREFIX }} ${{ matrix.value.CONFIG_NAME }}"
           set -o pipefail
-          make CCACHE_COMPILERCHECK=content -j$(nproc) 2>&1 | perl -nE 'BEGIN{$|=1; $t0=time} $t=time; printf "[%5ds] %s", $t-$t0, $_' || make CCACHE_COMPILERCHECK=content -j1 V=s
+          if ! make CCACHE_COMPILERCHECK=content -j$(nproc) 2>&1 | perl -nE 'BEGIN{$|=1; $t0=time} $t=time; printf "[%5ds] %s", $t-$t0, $_'; then
+            echo "::warning::Parallel firmware build failed; retrying with one thread and verbose output (original failure above)."
+            make CCACHE_COMPILERCHECK=content -j1 V=s
+          fi
           df -h
 
       - name: Report compiler hits, misses and size

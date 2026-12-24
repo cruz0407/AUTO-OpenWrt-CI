@@ -16,5 +16,9 @@ if [ -f feeds/kenzo/smartdns/Makefile ] && ! grep -q '+zlib' feeds/kenzo/smartdn
   echo "✓ 已修复 smartdns 缺少 zlib 依赖"
 fi
 
+# vlmcsd svn1113 的编译器显示字符串必须兼容 CC="ccache <compiler>"。
+# 只修当前 Lienol 源码配方；目标包和 ccache 仍然启用。
+bash "$(dirname "$0")/vlmcsd/setup.sh" || exit 1
+
 echo "DIY Part3: 无需额外操作（占位）"
 echo "DIY Part3 完成！"

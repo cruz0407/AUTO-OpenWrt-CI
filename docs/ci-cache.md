@@ -30,3 +30,9 @@ oras repo tags ghcr.io/OWNER/openwrt-cache-v2-immortalwrt-x86_64
 run #58 的 ImmortalWrt 固件仍成功，但基础、完整 OCI 保存均被旧防泄漏规则拒绝。该日志没有输出实际路径；用两套配方固定的 LibreSSL 公开源码和原生安装钩子已确切复现同一拒绝：`staging_dir/host/etc/ssl/cert.pem` 是 host 工具的公开 CA 证书集合，并非私钥。当前仅该固定路径、普通独立文件（禁止链接）、且字节 SHA-256 等于已核验的 3.7.3 或 4.2.1 公共证书集合时，才会保留。其他 PEM（含同名、其他位置、篡改、大小写、链接和未知版本）不得凭名字进入归档；签名/下载/rootfs/固件边界不变。归档恢复亦重新核验。未匹配诊断只记录固定类别，不记录真实未知文件名、内容或 digest。
 
 若上游 LibreSSL 升版、CA 集合改变，遵循 fail-closed：固件照常构建，但本轮专用 OCI 快照不保存。维护者应读取对应平台当前 `tools/libressl/Makefile` 的 `PKG_HASH`，从官方镜像取得并核对源码 tarball，再用原生安装钩子确认固定文件的真实路径、仅公有 X.509 证书与安装字节 SHA-256；通过双平台原安装/归档和恶意路径测试后，才能为新版本新增精确 SHA-256。切勿全局放开 `*.pem` 或接受仅以名称判断的证书。
+
+### LEDE vlmcsd 编译回归（run #58）
+
+LEDE #58 原生工具链成功，正式并行编译在 `package/feeds/lienol/vlmcsd` 首次报 GCC `cannot specify '-o' with '-c', '-S' or '-E' with multiple files`，全局单线程重试仍失败。固定源码 svn1113 的 `src/GNUmakefile` 原本将 `CC="ccache <compiler>"` 中的空格带入未经 shell 分组的显示宏 `-DVLMCSD_COMPILER`，把真实编译器名变成额外文件参数。本仓仅在 LEDE 当前活动 Lienol 配方安装一行源码补丁：显示宏使用真实末尾编译器 basename，编译命令仍走完整 CC（含 ccache）。原有版本/source hash、软件包配置、编译和部署逻辑不改。全局失败重试保持原样（并行→一次单线程 verbose），新增显式日志警告，方便识别 fallback 及原错误。
+
+当前真实 Lienol 配方及 SHA-256 固定源码已复现旧错误；补丁后真实 ccache/GCC 对象测试及完整宿主源码编译均通过，未执行生成程序。CI 实际 musl GCC 13.3 完整固件仍需下一轮验收。后续源码更新若版本/哈希漂移，禁止把此补丁盲套到其他 recipe；应重新审查和验证。
