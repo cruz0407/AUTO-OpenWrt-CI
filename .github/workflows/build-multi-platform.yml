@@ -13,32 +13,37 @@ on:
   push:
     branches:
       - master
-    paths:
-      - '.github/workflows/build-multi-platform.yml'
-      - 'configs/**'
-      - 'diy_part/**'
-      - 'compile_script/**'
 
 jobs:
   generate-matrix:
     runs-on: ubuntu-22.04
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      has_work: ${{ steps.set-matrix.outputs.has_work }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
 
       - name: Generate build matrix
         id: set-matrix
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
         run: bash compile_script/platforms.sh
 
   build:
     needs: generate-matrix
+    if: needs.generate-matrix.outputs.has_work == 'true'
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.generate-matrix.outputs.matrix) }}
 
+    env:
+      # Manual SSH debugging never exports or restores a cache.
+      CACHE_ALLOWED: ${{ github.ref == 'refs/heads/master' && github.event.inputs.ssh != 'true' }}
     permissions:
       contents: write
       packages: write
@@ -46,6 +51,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Space cleanup & Install dependencies
         run: |
@@ -62,43 +69,6 @@ jobs:
       - name: Clone OpenWrt source
         run: |
           git clone --depth 1 ${{ matrix.value.REPO_URL }} -b ${{ matrix.value.REPO_BRANCH }} openwrt
-
-      - name: Setup Docker & Login GHCR
-        run: |
-          sudo systemctl stop docker
-          sudo mkdir -p /workdir/docker
-          echo '{"data-root":"/workdir/docker"}' | sudo tee /etc/docker/daemon.json
-          sudo systemctl start docker
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-          echo "Docker data-root: $(docker info | grep 'Docker Root Dir')"
-
-      - name: Restore cache from GHCR
-        run: |
-          REPO_OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          OS_VER=$(lsb_release -rs)
-          PLATFORM_TAG=$(echo "${{ matrix.value.PLATFORM }}-${{ matrix.value.CONFIG_NAME }}-ubuntu${OS_VER}" | tr '[:upper:]' '[:lower:]')
-          IMAGE_TAG="ghcr.io/${REPO_OWNER_LOWER}/openwrt-cache-${PLATFORM_TAG}:latest"
-          echo "缓存镜像: $IMAGE_TAG"
-
-          if docker pull "$IMAGE_TAG" 2>/dev/null; then
-            docker create --name cache_tmp "$IMAGE_TAG" /bin/true
-            docker export cache_tmp > /tmp/cache_exported.tar
-            docker rm cache_tmp
-            docker rmi "$IMAGE_TAG" -f
-
-            tar -xf /tmp/cache_exported.tar --wildcards "op_cache_raw_*" 2>/dev/null || true
-
-            if ls op_cache_raw_* 1>/dev/null 2>&1; then
-              cat op_cache_raw_* | tar -I "zstd -T0" -xf - -C openwrt/
-              rm -f /tmp/cache_exported.tar op_cache_raw_*
-              echo "✅ 缓存恢复成功！"
-            else
-              echo "⊙ 未找到有效缓存分块，将进行完整编译"
-              rm -f /tmp/cache_exported.tar
-            fi
-          else
-            echo "⊙ 未找到远程缓存镜像，将进行完整编译"
-          fi
 
       - name: SSH debug session
         uses: mxschmitt/action-tmate@v3.23
@@ -139,6 +109,7 @@ jobs:
       - name: Validate image package selection before building
         run: |
           cd openwrt
+          bash ../compile_script/compiler-cache.sh enable
           make defconfig
           python3 ../compile_script/package-preflight.py check \
             --intent "../${{ matrix.value.CONFIG_FILE }}" "../${{ matrix.value.SEED_CONFIG }}" \
@@ -147,90 +118,126 @@ jobs:
             python3 ../diy_part/immortalwrt_diy/fix-file-ownership.py verify
           fi
 
+      - name: Fetch upstream tool and toolchain sources
+        if: env.CACHE_ALLOWED == 'true'
+        continue-on-error: true
+        id: base_fetch
+        working-directory: openwrt
+        run: make -j"$(nproc)" tools/download toolchain/download || make -j1 V=s tools/download toolchain/download
+
+      - name: Fingerprint actual base source downloads
+        if: steps.base_fetch.outcome == 'success'
+        id: base_dl
+        continue-on-error: true
+        working-directory: openwrt
+        run: python3 ../compile_script/build-inputs.py downloads
+
       - name: Download packages
+        working-directory: openwrt
+        run: make download -j"$(nproc)" || make download -j1 V=s
+
+      - name: Fingerprint complete source downloads
+        if: steps.base_dl.outcome == 'success'
+        id: full_dl
+        continue-on-error: true
+        working-directory: openwrt
+        run: python3 ../compile_script/build-inputs.py downloads
+
+      - name: Identify compatible build and compiler caches
+        id: keys
+        continue-on-error: true
+        if: steps.full_dl.outcome == 'success'
+        working-directory: openwrt
         run: |
-          cd openwrt
-          make download -j$(nproc) || make download -j1 V=s
-          find dl -size -1024c -exec rm -f {} \;
+          time python3 ../compile_script/cache-key.py --tree . --project .. \
+            --platform '${{ matrix.value.PLATFORM }}' --target '${{ matrix.value.CONFIG_NAME }}' \
+            --base-downloads '${{ steps.base_dl.outputs.digest }}' --full-downloads '${{ steps.full_dl.outputs.digest }}'
+          repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/openwrt-cache-v2-${{ matrix.value.PLATFORM }}-${{ matrix.value.CONFIG_NAME }}"
+          echo "OCI_CACHE_REPO=$repo" >> "$GITHUB_ENV"
+
+      - name: Stabilize verified source timestamps for OpenWrt prepared stamps
+        id: normalized
+        if: steps.keys.outcome == 'success'
+        continue-on-error: true
+        working-directory: openwrt
+        run: python3 ../compile_script/build-inputs.py normalize
+
+      # Docker remains available on the runner. ORAS streams OCI blobs directly
+      # rather than materializing a second image store and docker export tar.
+      - name: Install ORAS
+        if: steps.normalized.outcome == 'success'
+        id: oras
+        continue-on-error: true
+        uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1.2.4
+        with:
+          version: '1.3.0'
+
+      - name: Authenticate dedicated build-cache package
+        if: steps.oras.outcome == 'success'
+        id: registry
+        continue-on-error: true
+        env:
+          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$REGISTRY_PASSWORD" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Restore verified build cache in isolation
+        if: steps.registry.outcome == 'success'
+        id: restore
+        run: |
+          python3 compile_script/ci-cache.py restore --root openwrt \
+            --repo "$OCI_CACHE_REPO" --key '${{ steps.keys.outputs.build_key }}' --base-key '${{ steps.keys.outputs.base_key }}'
+
+      - name: Restore compiler objects
+        if: steps.normalized.outcome == 'success'
+        id: cc_restore
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: openwrt/.ccache
+          key: cc-v2-${{ steps.keys.outputs.ccache_key }}-${{ steps.keys.outputs.build_key }}
+          restore-keys: |
+            cc-v2-${{ steps.keys.outputs.ccache_key }}-
+
+      - name: Initialize compiler cache counters
+        id: cc_init
+        working-directory: openwrt
+        run: bash ../compile_script/compiler-cache.sh init
 
       - name: Compile tools & toolchain (base)
         run: |
           cd openwrt
-          touch /tmp/base_compilation_marker
           echo "==== 1/2 编译 tools ===="
-          time make tools/compile -j$(nproc) || exit 1
+          time make CCACHE_COMPILERCHECK=content tools/compile -j$(nproc) || exit 1
           echo "==== 2/2 编译 toolchain ===="
-          time make toolchain/compile -j$(nproc) || exit 1
+          time make CCACHE_COMPILERCHECK=content toolchain/compile -j$(nproc) || exit 1
 
-      - name: Checkpoint cache save
+      - name: Preserve successful base before firmware build
+        if: steps.registry.outcome == 'success' && steps.restore.outputs.kind != 'full' && steps.restore.outputs.kind != 'base'
+        continue-on-error: true
         run: |
-          cd openwrt
-          # 检查是否有新编译产物
-          IGNORE_PATTERN="staging_dir/host/stamp/\.tools_compile_|staging_dir/target-[^/]+/stamp/\.target_prereq$"
-
-          CHANGED=$(find build_dir staging_dir -type f \
-            -newer /tmp/base_compilation_marker -path "*/stamp/*" 2>/dev/null | \
-            grep -E -v "$IGNORE_PATTERN" | wc -l)
-
-          if [ "$CHANGED" -eq 0 ]; then
-            echo "⊙ Base 阶段无新编译产物，跳过缓存上传"
-            exit 0
-          fi
-
-          echo "✓ 检测到 $CHANGED 个新编译产物，开始保存缓存..."
-
-          # 裁剪旧内核版本目录
-          for d in build_dir/target-*/linux-*/; do
-            [ -d "$d" ] && (cd "$d" && ls -dt linux-* 2>/dev/null | tail -n +2 | xargs -r rm -rf)
-          done
-
-          # 修复 dl/ 时间戳防止伪重编译
-          find dl -type f -exec touch -t 200001010000 {} \; 2>/dev/null || true
-
-          # 压缩（zstd 级别 10）+ 分块（5GB）
-          echo "压缩 build_dir + staging_dir + dl ..."
-          tar -I "zstd -T0 -10" -cf - build_dir staging_dir dl 2>/dev/null | \
-            split -a 3 -d -b 5000M - /tmp/op_cache_raw_
-
-          # 构建多层 Docker 镜像
-          cd /tmp
-          echo "FROM scratch" > Dockerfile
-          count=1
-          for f in op_cache_raw_*; do
-            mkdir -p "layer$count"
-            mv "$f" "layer$count/"
-            echo "COPY layer$count /" >> Dockerfile
-            count=$((count + 1))
-          done
-
-          REPO_OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          OS_VER=$(lsb_release -rs)
-          PLATFORM_TAG=$(echo "${{ matrix.value.PLATFORM }}-${{ matrix.value.CONFIG_NAME }}-ubuntu${OS_VER}" | tr '[:upper:]' '[:lower:]')
-          IMAGE_TAG="ghcr.io/${REPO_OWNER_LOWER}/openwrt-cache-${PLATFORM_TAG}:latest"
-
-          echo "构建缓存镜像: $IMAGE_TAG ($((count - 1)) layers)"
-          docker build -t "$IMAGE_TAG" .
-          docker push "$IMAGE_TAG"
-          echo "✅ 缓存镜像已推送"
-
-          # 清理
-          rm -rf layer* Dockerfile op_cache_raw_*
-          docker rmi "$IMAGE_TAG" -f || true
+          python3 compile_script/ci-cache.py save --root openwrt --repo "$OCI_CACHE_REPO" \
+            --key '${{ steps.keys.outputs.base_key }}' --kind base --run "$GITHUB_RUN_NUMBER" --attempt "$GITHUB_RUN_ATTEMPT"
 
       - name: Compile firmware
         run: |
           cd openwrt
           echo "$(nproc) thread build — ${{ matrix.value.RELEASE_PREFIX }} ${{ matrix.value.CONFIG_NAME }}"
           set -o pipefail
-          make -j$(nproc) 2>&1 | perl -nE 'BEGIN{$|=1; $t0=time} $t=time; printf "[%5ds] %s", $t-$t0, $_' || make -j1 V=s
+          make CCACHE_COMPILERCHECK=content -j$(nproc) 2>&1 | perl -nE 'BEGIN{$|=1; $t0=time} $t=time; printf "[%5ds] %s", $t-$t0, $_' || make CCACHE_COMPILERCHECK=content -j1 V=s
           df -h
+
+      - name: Report compiler hits, misses and size
+        if: ${{ !cancelled() && steps.cc_init.outcome == 'success' }}
+        continue-on-error: true
+        working-directory: openwrt
+        run: bash ../compile_script/compiler-cache.sh stats
 
       - name: Organize firmware
         run: |
           echo "=== 固件目录结构 ==="
           find openwrt/bin/targets -type f -name "*.img.gz" -o -name "*.manifest" -o -name "*.buildinfo" 2>/dev/null | sort
-          FIRMWARE_DIR=$(ls -d openwrt/bin/targets/*/* 2>/dev/null | head -1)
-          if [ -z "$FIRMWARE_DIR" ]; then
+          FIRMWARE_DIR=openwrt/bin/targets/x86/64
+          if [ ! -d "$FIRMWARE_DIR" ]; then
             echo "❌ 错误：找不到固件目录！"
             ls -R openwrt/bin/targets/ 2>/dev/null || echo "bin/targets 为空"
             exit 1
@@ -240,8 +247,9 @@ jobs:
           if [ "${{ matrix.value.PLATFORM }}" = "immortalwrt" ]; then
             python3 compile_script/package-preflight.py manifest "$FIRMWARE_DIR"/*.manifest --require filebrowser luci-app-filebrowser zerotier luci-app-zerotier luci-i18n-filebrowser-zh-cn luci-i18n-zerotier-zh-cn
           fi
+          rm -rf "$FIRMWARE_DIR/packages"
+          python3 compile_script/release-check.py "$FIRMWARE_DIR" '${{ matrix.value.PLATFORM }}'
           cd "$FIRMWARE_DIR"
-          rm -rf packages
           echo "=== 最终上传文件 ==="
           ls -lah
           echo "FIRMWARE=$PWD" >> $GITHUB_ENV
@@ -249,11 +257,30 @@ jobs:
       - name: Generate release tag
         id: tag
         run: |
-          echo "release_tag=$(date +'%Y.%m.%d-%H%M')" >> $GITHUB_OUTPUT
+          echo "release_tag=$(date -u +'%Y.%m.%d-%H%M')-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
 
       - name: Upload firmware to release
         uses: softprops/action-gh-release@v2
         with:
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
           tag_name: ${{ steps.tag.outputs.release_tag }}-${{ matrix.value.PLATFORM }}
           files: ${{ env.FIRMWARE }}/*
           name: ${{ matrix.value.RELEASE_PREFIX }} ${{ matrix.value.CONFIG_NAME }} ${{ steps.tag.outputs.release_tag }}
+
+      # Only publish a full cache from a verified, released image. A restored
+      # full snapshot for the exact inputs is already good; do not duplicate it.
+      - name: Save validated build outputs for the next build
+        if: success() && steps.registry.outcome == 'success' && steps.restore.outputs.kind != 'full'
+        continue-on-error: true
+        run: |
+          python3 compile_script/ci-cache.py save --root openwrt --repo "$OCI_CACHE_REPO" \
+            --key '${{ steps.keys.outputs.build_key }}' --kind full --run "$GITHUB_RUN_NUMBER" --attempt "$GITHUB_RUN_ATTEMPT"
+
+      - name: Save compiler objects after success
+        if: success() && steps.normalized.outcome == 'success' && steps.cc_restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: openwrt/.ccache
+          key: cc-v2-${{ steps.keys.outputs.ccache_key }}-${{ steps.keys.outputs.build_key }}

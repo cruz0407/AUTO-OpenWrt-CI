@@ -51,7 +51,11 @@ class ImageChecks(unittest.TestCase):
                       "clashoo", "nikki", "luci-i18n-clashoo-zh-cn", "luci-i18n-fchomo-zh-cn"):
             self.assertEqual(sum(proxy in line.split() for line in workflow.splitlines()
                                  if "--require " in line), 2, proxy)
-        self.assertIn("docker push", workflow)  # host cache, not a target package
+        # CI retains host Docker; OCI cache uploads now use host-side ORAS.
+        self.assertIn("docker images", workflow)
+        self.assertIn("oras login ghcr.io", workflow)
+        self.assertIn("ci-cache.py save", workflow)
+        self.assertIn('["oras", "push"', (REPO/"compile_script/ci-cache.py").read_text())
 
     @unittest.skipUnless(ROOT, "set OPENWRT_TEST_ROOT to exercise a real branch metadata parser and packager")
     def test_native_parser_and_gate(self):
