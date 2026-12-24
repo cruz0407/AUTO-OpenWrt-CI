@@ -117,6 +117,7 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
           bash ../diy_part/mihomo/setup.sh
+          bash ../diy_part/ghfu/setup.sh "${{ matrix.value.PLATFORM }}"
           if [ "${{ matrix.value.PLATFORM }}" = "immortalwrt" ]; then
             python3 ../diy_part/immortalwrt_diy/fix-file-ownership.py
           fi
@@ -141,7 +142,7 @@ jobs:
           make defconfig
           python3 ../compile_script/package-preflight.py check \
             --intent "../${{ matrix.value.CONFIG_FILE }}" "../${{ matrix.value.SEED_CONFIG }}" \
-            --require luci-app-nikki luci-app-clashoo luci-app-fchomo nikki clashoo mihomo luci-i18n-clashoo-zh-cn luci-i18n-fchomo-zh-cn
+            --require luci-app-nikki luci-app-clashoo luci-app-fchomo nikki clashoo mihomo luci-i18n-clashoo-zh-cn luci-i18n-fchomo-zh-cn luci-app-ghfu
           if [ "${{ matrix.value.PLATFORM }}" = "immortalwrt" ]; then
             python3 ../diy_part/immortalwrt_diy/fix-file-ownership.py verify
           fi
@@ -235,7 +236,7 @@ jobs:
             exit 1
           fi
           echo "固件目录: $FIRMWARE_DIR"
-          python3 compile_script/package-preflight.py manifest "$FIRMWARE_DIR"/*.manifest --require luci-app-nikki luci-app-clashoo luci-app-fchomo nikki clashoo mihomo luci-i18n-clashoo-zh-cn luci-i18n-fchomo-zh-cn
+          python3 compile_script/package-preflight.py manifest "$FIRMWARE_DIR"/*.manifest --require luci-app-nikki luci-app-clashoo luci-app-fchomo nikki clashoo mihomo luci-i18n-clashoo-zh-cn luci-i18n-fchomo-zh-cn luci-app-ghfu
           if [ "${{ matrix.value.PLATFORM }}" = "immortalwrt" ]; then
             python3 compile_script/package-preflight.py manifest "$FIRMWARE_DIR"/*.manifest --require filebrowser luci-app-filebrowser zerotier luci-app-zerotier luci-i18n-filebrowser-zh-cn luci-i18n-zerotier-zh-cn
           fi

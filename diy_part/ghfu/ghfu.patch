@@ -1,0 +1,499 @@
+diff --git a/luci-app-ghfu/Makefile b/luci-app-ghfu/Makefile
+index fe0ea5b..889ae5c 100644
+--- a/luci-app-ghfu/Makefile
++++ b/luci-app-ghfu/Makefile
+@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=luci-app-ghfu
+ PKG_VERSION:=1.3.3
+-PKG_RELEASE:=1
++PKG_RELEASE:=2
+ PKG_LICENSE:=GPL-3.0-only
+ PKG_LICENSE_FILES:=LICENSE
+ PKG_MAINTAINER:=smallprogram
+diff --git a/luci-app-ghfu/luasrc/controller/ghfu.lua b/luci-app-ghfu/luasrc/controller/ghfu.lua
+index 9519c13..68db0cb 100644
+--- a/luci-app-ghfu/luasrc/controller/ghfu.lua
++++ b/luci-app-ghfu/luasrc/controller/ghfu.lua
+@@ -11,6 +11,7 @@ local uci = require("luci.model.uci").cursor()
+ local fs = require "nixio.fs"
+ local sys = require "luci.sys"
+ local util = require "luci.util"
++local policy = require "luci.model.ghfu_policy"
+ 
+ local CFG = "ghfu"
+ local SEC = "main"
+@@ -110,7 +111,7 @@ end
+ local function get_cfg()
+     migrate_legacy_filter_cfg()
+     return {
+-        github_repo = uci:get(CFG, SEC, "github_repo") or "smallprogram/OpenWrtAction",
++        github_repo = uci:get(CFG, SEC, "github_repo") or "cruz0407/AUTO-OpenWrt-CI",
+         selected_release = uci:get(CFG, SEC, "selected_release") or "",
+         keep_config = uci:get(CFG, SEC, "keep_config") or "1",
+         fetch_timeout = uci:get(CFG, SEC, "fetch_timeout") or "15",
+@@ -293,146 +294,49 @@ local function get_app_version()
+     return ""
+ end
+ 
+-local function parse_assets(raw_assets)
+-    local assets = {}
+-    if not raw_assets or type(raw_assets) ~= "table" then
+-        return assets
+-    end
+-
+-    local tmp = {}
+-    for k, a in pairs(raw_assets) do
+-        if type(a) == "table" then
+-            local digest_raw = tostring(a.digest or "")
+-            local sha256_val = digest_raw:match("^sha256:([a-f0-9]+)$") or ""
+-            tmp[#tmp + 1] = {
+-                idx = tonumber(k) or (1000000 + #tmp),
+-                name = a.name or "",
+-                url = a.browser_download_url or "",
+-                size = a.size or 0,
+-                sha256 = sha256_val
+-            }
+-        end
+-    end
+-
+-    table.sort(tmp, function(x, y)
+-        return (x.idx or 0) < (y.idx or 0)
+-    end)
+-
+-    for _, a in ipairs(tmp) do
+-        assets[#assets + 1] = {
+-            name = a.name,
+-            url = a.url,
+-            size = a.size,
+-            sha256 = a.sha256
+-        }
+-    end
+-
+-    return assets
+-end
+-
+-local function release_from_obj(obj)
+-    return {
+-        tag_name = obj.tag_name or "",
+-        release_name = obj.name or obj.tag_name or "",
+-        published_at = obj.published_at or "",
+-        html_url = obj.html_url or "",
+-        assets = parse_assets(obj.assets)
+-    }
+-end
+-
+-local fetch_github_json
+-
+-local function fetch_previous_release_with_assets(repo, timeout, accept_header, exclude_tag)
+-    local releases_url = "https://api.github.com/repos/" .. repo .. "/releases?per_page=10"
+-    local rel_obj = fetch_github_json(releases_url, timeout, accept_header)
+-    if not rel_obj or type(rel_obj) ~= "table" then
+-        return nil
+-    end
+-
+-    local rel_tmp = {}
+-    for k, v in pairs(rel_obj) do
+-        if type(v) == "table" then
+-            rel_tmp[#rel_tmp + 1] = {
+-                idx = tonumber(k) or (1000000 + #rel_tmp),
+-                item = v
+-            }
+-        end
+-    end
+-
+-    table.sort(rel_tmp, function(x, y)
+-        return (x.idx or 0) < (y.idx or 0)
+-    end)
+-
+-    for _, r in ipairs(rel_tmp) do
+-        local candidate = release_from_obj(r.item)
+-        if candidate.tag_name ~= "" and candidate.tag_name ~= exclude_tag and #candidate.assets > 0 then
+-            return candidate
+-        end
+-    end
+-
+-    return nil
+-end
+-
+-fetch_github_json = function(url, timeout, accept_header)
+-    local cmd = "wget -T " .. tostring(timeout) .. " --header=" .. util.shellquote(accept_header) .. " -qO- " .. util.shellquote(url) .. " 2>/dev/null"
+-    local raw = sys.exec(cmd)
+-
+-    -- Fallback for wget variants without custom-header support.
+-    if not raw or raw == "" then
+-        local fallback = "wget -T " .. tostring(timeout) .. " -qO- " .. util.shellquote(url) .. " 2>/dev/null"
+-        raw = sys.exec(fallback)
+-    end
+-
+-    if not raw or raw == "" then
+-        return nil, tr("Failed to fetch GitHub release data")
+-    end
+-
+-    local obj = jsonc.parse(raw)
+-    if not obj then
+-        return nil, tr("Failed to parse GitHub API response")
+-    end
+-
+-    return obj
+-end
+-
+ local function fetch_latest_release(repo, timeout)
++    if not policy.valid_repo(repo) then return nil, tr("Invalid GitHub repository") end
++    local dev, reason = policy.device(fs.readfile("/usr/share/ghfu/platform"),
++        fs.readfile("/etc/openwrt_release"), fs.readfile("/proc/mounts"),
++        fs.access("/sys/firmware/efi"))
++    if not dev then return nil, reason end
+     local t = math.floor(tonumber(timeout) or 15)
+     if t < 5 then t = 5 end
+     if t > 300 then t = 300 end
+-    local accept = "Accept: application/vnd.github.full+json"
+-    local latest_url = "https://api.github.com/repos/" .. repo .. "/releases/latest"
+-    local obj, err = fetch_github_json(latest_url, t, accept)
+-    if not obj then
+-        return nil, err
+-    end
+-
+-    if obj.message and not obj.tag_name then
+-        return nil, tr("GitHub API error: ") .. tostring(obj.message)
+-    end
+-
+-    local latest = release_from_obj(obj)
+-    local info = {
+-        fallback_used = false,
+-        partial_assets = false
+-    }
++    local function fetch(url)
++        return sys.exec("wget -T " .. tostring(t) .. " -qO- " .. util.shellquote(url) .. " 2>/dev/null")
++    end
++    local raw = fetch("https://api.github.com/repos/" .. repo .. "/releases?per_page=30")
++    if not raw or raw == "" then return nil, tr("Failed to fetch GitHub release data") end
++    local releases = jsonc.parse(raw)
++    local function verified_metadata(asset)
++        if asset.size > 131072 then return nil end
++        local body = fetch(asset.url)
++        if not body or #body ~= asset.size then return nil end
++        local digest = trim(sys.exec("printf %s " .. util.shellquote(body) .. " | sha256sum | awk '{print $1}'"))
++        if digest ~= asset.sha256 then return nil end
++        return body
++    end
++    return policy.select(repo, dev, releases, verified_metadata, jsonc.parse)
++end
+ 
+-    if #latest.assets > 0 then
+-        local prev = fetch_previous_release_with_assets(repo, t, accept, latest.tag_name)
+-        if prev and #prev.assets > #latest.assets then
+-            info.partial_assets = true
+-        end
+-        return latest, nil, info
+-    end
++local function new_nonce()
++    local f = io.open("/dev/urandom", "rb")
++    if not f then return nil end
++    local bytes = f:read(16)
++    f:close()
++    if not bytes or #bytes ~= 16 then return nil end
++    local out = {}
++    for i = 1, #bytes do out[i] = string.format("%02x", bytes:byte(i)) end
++    return table.concat(out)
++end
+ 
+-    -- Latest release exists but assets are not ready yet (e.g. CI still uploading).
+-    -- Fallback to the previous release that already has assets.
+-    local fallback = fetch_previous_release_with_assets(repo, t, accept, latest.tag_name)
+-    if fallback then
+-        info.fallback_used = true
+-        return fallback, nil, info
+-    end
++local function proof_path(nonce)
++    return "/tmp/ghfu-proof-" .. nonce
++end
+ 
+-    return latest, nil, info
++local function reject_download(msg)
++    json_resp({ok = false, logs = {msg}})
+ end
+ 
+ function index()
+@@ -565,7 +469,7 @@ function action_config()
+     local valid_extensions = http.formvalue("valid_extensions")
+ 
+     local has_basic = (http.formvalue("repo") ~= nil) or (keep_config ~= nil) or (http.formvalue("fetch_timeout") ~= nil)
+-    if has_basic and repo == "" then
++    if has_basic and not policy.valid_repo(repo) then
+         json_resp({
+             ok = false,
+             msg = tr("GitHub repository cannot be empty"),
+@@ -602,40 +506,31 @@ function action_download()
+         asset_digest = ""
+     end
+ 
+-    local logs = {}
+-
+-    if repo == "" then
+-        logs[#logs + 1] = tr("GitHub repository cannot be empty")
+-        json_resp({ ok = false, logs = logs })
+-        return
+-    end
+-
+-    set_cfg(repo, selected_release, keep_config)
+-
+-    if selected_release == "" then
+-        logs[#logs + 1] = tr("Please select firmware to upgrade")
+-        json_resp({ ok = false, logs = logs })
+-        return
+-    end
+-
+-    if asset_url == "" then
+-        logs[#logs + 1] = tr("Please select a firmware asset")
+-        json_resp({ ok = false, logs = logs })
+-        return
++    if not policy.valid_repo(repo) or repo:lower() ~= normalize_repo(cfg.github_repo):lower() then
++        return reject_download("Save the GitHub repository before downloading")
+     end
+-
+-    if not asset_url:match("^https://") then
+-        logs[#logs + 1] = tr("Invalid firmware URL, only https is supported")
+-        json_resp({ ok = false, logs = logs })
+-        return
++    local latest, err = fetch_latest_release(repo, cfg.fetch_timeout)
++    if not latest then return reject_download(err) end
++    local asset = latest.assets[1]
++    local selection_matches = selected_release == asset.name or selected_release == latest.release_name .. " / " .. asset.name
++    if not selection_matches or not policy.same_asset(asset, asset_name, asset_url, asset_size, asset_digest) then
++        return reject_download("Selected asset is not the verified compatible combined image")
+     end
+ 
+-    local clean_name = asset_name:gsub("[^%w%._%-]", "_")
+-    if clean_name == "" then
+-        clean_name = "firmware.bin.gz"
++    -- The caller's URL, size and digest are never used as download authority.
++    asset_url, asset_size, asset_digest = asset.url, asset.size, asset.sha256
++    local nonce = new_nonce()
++    if not nonce then return reject_download("Unable to create download identity") end
++    local clean_name = asset.name
++    local fw_name = nonce .. "_" .. clean_name
++    local fw_path = "/tmp/ghfu_" .. fw_name
++    local proof = {repo = repo, tag = latest.tag_name, fw_name = fw_name, name = asset.name,
++                   url = asset.url, size = asset.size, digest = asset.sha256, keep_config = keep_config}
++    if not fs.writefile(proof_path(nonce), jsonc.stringify(proof)) then
++        return reject_download("Unable to save verified download identity")
+     end
+-
+-    local fw_path = "/tmp/ghfu_" .. clean_name
++    set_cfg(repo, selected_release, keep_config)
++    local logs = {}
+     local progress_log = "/tmp/ghfu-download-progress.log"
+     local raw_log = "/tmp/ghfu-download-raw.log"
+     local download_timeout = math.floor(tonumber(cfg.fetch_timeout) or 15)
+@@ -650,7 +545,8 @@ function action_download()
+     local shell_script = table.concat({
+         "progress_log=", util.shellquote(progress_log), "\n",
+         "raw_log=", util.shellquote(raw_log), "\n",
+-        "target=", util.shellquote(fw_path), "\n",
++        "target=", util.shellquote(fw_path .. ".part"), "\n",
++        "final_target=", util.shellquote(fw_path), "\n",
+         "total=", tostring(math.max(0, math.floor(asset_size))), "\n",
+         "timeout=", tostring(download_timeout), "\n",
+         "url=", util.shellquote(asset_url), "\n",
+@@ -696,27 +592,19 @@ function action_download()
+         "rc=$?\n",
+         "size=$(wc -c < \"$target\" 2>/dev/null)\n",
+         "[ -z \"$size\" ] && size=0\n",
+-        "if [ \"$rc\" -eq 0 ] && [ -s \"$target\" ]; then\n",
++        "expected=", util.shellquote(asset_digest), "\n",
++        "if [ \"$rc\" -eq 0 ] && [ \"$size\" = \"$total\" ]; then\n",
+         "    sha256=$(sha256sum \"$target\" 2>/dev/null | awk '{print $1}')\n",
+-        "    expected=", util.shellquote(asset_digest), "\n",
+-        "    if [ -n \"$expected\" ] && [ -n \"$sha256\" ]; then\n",
+-        "        if [ \"$sha256\" = \"$expected\" ]; then\n",
+-        "            echo \"SHA256OK|$sha256\" >> \"$progress_log\"\n",
+-        "            echo \"DONE|OK|$size|$total|$target\" >> \"$progress_log\"\n",
+-        "        else\n",
+-        "            echo \"SHA256FAIL|$sha256|$expected\" >> \"$progress_log\"\n",
+-        "            echo \"DONE|FAIL|$size|$total|$target\" >> \"$progress_log\"\n",
+-        "            rm -f \"$target\"\n",
+-        "        fi\n",
+-        "    else\n",
+-        "        echo \"DONE|OK|$size|$total|$target\" >> \"$progress_log\"\n",
+-        "    fi\n",
+-        "else\n",
+-        "    echo \"DONE|FAIL|$size|$total|$target\" >> \"$progress_log\"\n",
+-        "    if [ -s \"$raw_log\" ]; then\n",
+-        "        sed 's/^/ERR|/' \"$raw_log\" >> \"$progress_log\"\n",
++        "    if [ \"$sha256\" = \"$expected\" ] && mv \"$target\" \"$final_target\"; then\n",
++        "        echo \"SHA256OK|$sha256\" >> \"$progress_log\"\n",
++        "        echo \"DONE|OK|$size|$total|$final_target\" >> \"$progress_log\"\n",
++        "        exit 0\n",
+         "    fi\n",
++        "    echo \"SHA256FAIL|$sha256|$expected\" >> \"$progress_log\"\n",
+         "fi\n",
++        "echo \"DONE|FAIL|$size|$total|$final_target\" >> \"$progress_log\"\n",
++        "rm -f \"$target\"\n",
++        "if [ -s \"$raw_log\" ]; then sed 's/^/ERR|/' \"$raw_log\" >> \"$progress_log\"; fi\n",
+     })
+ 
+     logs[#logs + 1] = tr("Downloading firmware: ") .. clean_name
+@@ -836,20 +724,39 @@ function action_upgrade()
+     local fw_name = trim(http.formvalue("fw_name") or "")
+ 
+     local logs = {}
+-
+-    -- Prevent path traversal: only allow safe filenames
+-    if fw_name == "" or not fw_name:match("^[%w%._%-]+$") then
+-        logs[#logs + 1] = tr("Invalid firmware file name")
+-        json_resp({ ok = false, logs = logs })
+-        return
++    if http.formvalue("confirmed") ~= "1" then
++        return reject_download("Explicit upgrade confirmation required")
++    end
++    local nonce, name = fw_name:match("^([a-f0-9]+)_([%w_.%-]+)$")
++    if not nonce or #nonce ~= 32 then return reject_download("No verified firmware download") end
++    local proof_file = proof_path(nonce)
++    local raw = fs.readfile(proof_file)
++    local proof = raw and jsonc.parse(raw)
++    if type(proof) ~= "table" or proof.fw_name ~= fw_name or proof.name ~= name
++        or proof.keep_config ~= keep_config then
++        return reject_download("No matching verified firmware download")
+     end
+-
+-    local fw_path = "/tmp/ghfu_" .. fw_name
+-    if not fs.access(fw_path) then
+-        logs[#logs + 1] = tr("Firmware file not found, please download again")
+-        json_resp({ ok = false, logs = logs })
+-        return
++    local cfg = get_cfg()
++    if not policy.valid_repo(proof.repo) or proof.repo:lower() ~= normalize_repo(cfg.github_repo):lower() then
++        return reject_download("GitHub repository changed; refresh and download again")
+     end
++    local latest, err = fetch_latest_release(proof.repo, cfg.fetch_timeout)
++    if not latest then return reject_download(err) end
++    if latest.tag_name ~= proof.tag or not policy.same_asset(latest.assets[1],
++            proof.name, proof.url, proof.size, proof.digest) then
++        return reject_download("Release or selected image changed; refresh and download again")
++    end
++    local fw_path = "/tmp/ghfu_" .. fw_name
++    local stat = fs.stat(fw_path)
++    if not stat or stat.size ~= proof.size then return reject_download("Downloaded firmware is incomplete") end
++    local digest = trim(sys.exec("sha256sum " .. util.shellquote(fw_path) .. " | awk '{print $1}'"))
++    if digest ~= proof.digest then return reject_download("Downloaded firmware SHA256 mismatch") end
++    if sys.call("/sbin/sysupgrade -T " .. util.shellquote(fw_path) .. " >/dev/null 2>&1") ~= 0 then
++        return reject_download("Native sysupgrade image validation failed")
++    end
++    -- Consume a verified identity before dispatch. A new download has a distinct
++    -- random filename, so it cannot overwrite this image through the web API.
++    if not fs.unlink(proof_file) then return reject_download("Download identity already consumed") end
+ 
+     local keep_flag = (keep_config == "1") and "" or "-n"
+     local up_cmd = "/sbin/sysupgrade " .. keep_flag .. " " .. util.shellquote(fw_path)
+diff --git a/luci-app-ghfu/luasrc/view/ghfu/main.htm b/luci-app-ghfu/luasrc/view/ghfu/main.htm
+index d227cde..09c0b7e 100644
+--- a/luci-app-ghfu/luasrc/view/ghfu/main.htm
++++ b/luci-app-ghfu/luasrc/view/ghfu/main.htm
+@@ -639,7 +639,7 @@ Repository: https://github.com/smallprogram/luci-app-ghfu
+             <div class="cbi-value">
+                 <label class="cbi-value-title" for="ghfu_repo" id="ghfu_repo_label"></label>
+                 <div class="cbi-value-field">
+-                    <input id="ghfu_repo" class="cbi-input-text ghfu-wide" type="text" value="smallprogram/OpenWrtAction" />
++                    <input id="ghfu_repo" class="cbi-input-text ghfu-wide" type="text" value="cruz0407/AUTO-OpenWrt-CI" />
+                 </div>
+             </div>
+ 
+@@ -1463,6 +1463,10 @@ Repository: https://github.com/smallprogram/luci-app-ghfu
+             updateTitle();
+                 byId('ghfu_refresh').disabled = false;
+                 if (!resp.ok) {
++                    assets = [];
++                    selectedAsset = null;
++                    renderAssets();
++                    byId('ghfu_upgrade').disabled = true;
+                     byId('ghfu_notes').disabled = true;
+                     latestReleaseUrl = '';
+                     if (typeof resp.tz_offset_min === 'number') {
+@@ -1544,6 +1548,9 @@ Repository: https://github.com/smallprogram/luci-app-ghfu
+             })
+             .catch(function(err) {
+                 byId('ghfu_refresh').disabled = false;
++                assets = [];
++                selectedAsset = null;
++                renderAssets();
+                 byId('ghfu_notes').disabled = true;
+                 latestReleaseUrl = '';
+                 renderStatusCard({
+@@ -1631,27 +1638,20 @@ Repository: https://github.com/smallprogram/luci-app-ghfu
+     }
+ 
+     function startUpgradeCountdown(fwName, keepConfig) {
+-        var sec = 5;
+-        showUpgradeModal('countdown', sec);
+-        appendLog(t('countdownPrefix') + sec + t('countdownSuffix'));
+-        var timer = setInterval(function() {
+-            sec--;
+-            if (sec <= 0) {
+-                clearInterval(timer);
+-                appendLog(t('startingUpgrade'));
+-                showUpgradeModal('upgrading');
+-                doUpgradeRequest(fwName, keepConfig);
+-            } else {
+-                showUpgradeModal('countdown', sec);
+-                appendLog(t('countdownPrefix') + sec + t('countdownSuffix'));
+-            }
+-        }, 1000);
++        var message = 'Firmware downloaded and verified. Start system upgrade now? / 固件已下载并校验，确认现在升级？';
++        if (!window.confirm(message)) {
++            restoreButtonsAfterDownload();
++            return;
++        }
++        showUpgradeModal('upgrading');
++        doUpgradeRequest(fwName, keepConfig);
+     }
+ 
+     function doUpgradeRequest(fwName, keepConfig) {
+         request('<%=url([[admin]], [[system]], [[ghfu]], [[upgrade]])%>', {
+             fw_name: fwName,
+-            keep_config: keepConfig
++            keep_config: keepConfig,
++            confirmed: '1'
+         }).then(function(resp) {
+             var lines = normalizeLogLines(resp.logs);
+             lines.forEach(appendLog);
+diff --git a/luci-app-ghfu/root/etc/config/ghfu b/luci-app-ghfu/root/etc/config/ghfu
+index 16e22a4..c5153f3 100644
+--- a/luci-app-ghfu/root/etc/config/ghfu
++++ b/luci-app-ghfu/root/etc/config/ghfu
+@@ -1,5 +1,5 @@
+ config ghfu 'main'
+-    option github_repo 'smallprogram/OpenWrtAction'
++    option github_repo 'cruz0407/AUTO-OpenWrt-CI'
+     option selected_release ''
+     option keep_config '1'
+     option fetch_timeout '15'
+diff --git a/luci-app-ghfu/root/etc/uci-defaults/99-ghfu-defaults b/luci-app-ghfu/root/etc/uci-defaults/99-ghfu-defaults
+index f5e62ab..32fd782 100755
+--- a/luci-app-ghfu/root/etc/uci-defaults/99-ghfu-defaults
++++ b/luci-app-ghfu/root/etc/uci-defaults/99-ghfu-defaults
+@@ -3,7 +3,7 @@
+ uci -q get ghfu.main >/dev/null || {
+     uci -q batch <<EOF
+ set ghfu.main=ghfu
+-set ghfu.main.github_repo='smallprogram/OpenWrtAction'
++set ghfu.main.github_repo='cruz0407/AUTO-OpenWrt-CI'
+ set ghfu.main.selected_release=''
+ set ghfu.main.keep_config='1'
+ set ghfu.main.fetch_timeout='15'
+@@ -13,6 +13,15 @@ EOF
+     uci commit ghfu
+ }
+ 
++# The former downstream hook wrote an unused .repo option. Upgrade only the
++# shipped upstream default/empty value; retain explicit other repositories.
++existing="$(uci -q get ghfu.main.github_repo)"
++if [ -z "$existing" ] || [ "$existing" = 'smallprogram/OpenWrtAction' ]; then
++    uci set ghfu.main.github_repo='cruz0407/AUTO-OpenWrt-CI' &&
++    uci set ghfu.main.selected_release='' &&
++    uci commit ghfu || exit 1
++fi
++
+ # Record firmware flash timestamp (recreated on every post-flash first boot)
+ date +%s > /etc/ghfu_flash_epoch
+ 

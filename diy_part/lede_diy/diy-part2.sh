@@ -51,16 +51,6 @@ echo "✓ ttyd 免密登录"
 sed -i 's/$1$V4UetPzk$CYXluq4wUazHjmCDBCqXF.//g' package/lean/default-settings/files/zzz-default-settings 2>/dev/null || true
 echo "✓ 已清除默认密码"
 
-# 配置 OTA 固件更新插件 (luci-app-ghfu)
-mkdir -p files/etc/uci-defaults
-cat << 'EOF' > files/etc/uci-defaults/99-ghfu-config
-#!/bin/sh
-uci set ghfu.@ghfu[0].repo='cruz0407/AUTO-OpenWrt-CI'
-uci set ghfu.@ghfu[0].enabled='1'
-uci commit ghfu
-exit 0
-EOF
-chmod +x files/etc/uci-defaults/99-ghfu-config
-echo "✓ OTA 更新插件已配置"
+# GHFU 默认值、平台标记和服务端校验由 feeds setup 统一管理。
 
 echo "DIY Part2 完成！"
