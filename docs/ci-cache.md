@@ -24,3 +24,9 @@ oras repo tags ghcr.io/OWNER/openwrt-cache-v2-immortalwrt-x86_64
 ```
 
 **验收与回退**：用相同 runner 镜像、依赖、源码/feeds 和配置至少比较冷、暖两次的 keys、restore 日志、ccache hit/miss 和阶段总耗时，记录 run/attempt、两个 manifest/EFI 摘要。Runner/feeds 不同不能直接当成等条件加速数据。在同一分钟产生的发布之间，以完整 tag `YYYY.MM.DD-HHMM-r<run_id>-a<attempt>-<platform>` 与精确 commit SHA 区分；不要移动已有 tag。撤回本次独立 CI 提交即恢复上版流程，不需要改固件插件或删除任何资产。
+
+### LibreSSL 公共 CA 文件例外
+
+run #58 的 ImmortalWrt 固件仍成功，但基础、完整 OCI 保存均被旧防泄漏规则拒绝。该日志没有输出实际路径；用两套配方固定的 LibreSSL 公开源码和原生安装钩子已确切复现同一拒绝：`staging_dir/host/etc/ssl/cert.pem` 是 host 工具的公开 CA 证书集合，并非私钥。当前仅该固定路径、普通独立文件（禁止链接）、且字节 SHA-256 等于已核验的 3.7.3 或 4.2.1 公共证书集合时，才会保留。其他 PEM（含同名、其他位置、篡改、大小写、链接和未知版本）不得凭名字进入归档；签名/下载/rootfs/固件边界不变。归档恢复亦重新核验。未匹配诊断只记录固定类别，不记录真实未知文件名、内容或 digest。
+
+若上游 LibreSSL 升版、CA 集合改变，遵循 fail-closed：固件照常构建，但本轮专用 OCI 快照不保存。维护者应读取对应平台当前 `tools/libressl/Makefile` 的 `PKG_HASH`，从官方镜像取得并核对源码 tarball，再用原生安装钩子确认固定文件的真实路径、仅公有 X.509 证书与安装字节 SHA-256；通过双平台原安装/归档和恶意路径测试后，才能为新版本新增精确 SHA-256。切勿全局放开 `*.pem` 或接受仅以名称判断的证书。

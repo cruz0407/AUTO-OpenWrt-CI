@@ -3,12 +3,12 @@
 import argparse
 import hashlib
 import fnmatch
-import glob
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -28,6 +28,70 @@ SECRET_NAMES = (
     "*.ipk", "*.apk", "*.img", "*.img.gz", "*.pem", "*.pkcs8", "*.pkcs12",
 )
 TARGET_ASSEMBLY = (".pkgdir", "apk-*", "ipkg-*", "root-*")
+# Exact public CA bundles installed by the upstream LibreSSL install-exec-hook.
+# Verified from the SHA-256-pinned OpenWrt source archives, not an arbitrary PEM
+# parser or the filename alone. New bytes/versions require a reviewed update.
+PUBLIC_CA_PATH = "staging_dir/host/etc/ssl/cert.pem"
+PUBLIC_CA_SHA256 = {
+    "fb1b6fca7160251b89f2765504b3bfd0d24ffe87d34b7502b370adf27144f499",  # LEDE LibreSSL 3.7.3
+    "b1ea0cc9d7678ddaa38e3f45655a6f5f0771328dc464245ef94cc8a93a69a209",  # ImmortalWrt LibreSSL 4.2.1
+}
+
+
+def verified_public_ca(path, relative):
+    if relative != PUBLIC_CA_PATH:
+        return False
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 1024 * 1024:
+        return False
+    return hash_file(path) in PUBLIC_CA_SHA256
+
+
+def scan_exclusions(root, roots, *, restoring=False):
+    """Do not print arbitrary paths, file bytes or hashes of rejected assets."""
+    literal = []
+    allowed_ca = False
+    denied = set()
+    def onerror(exc):
+        raise ValueError("cache asset inventory unreadable; refusing archive")
+    def excluded(entry):
+        return matched(entry, SECRET_NAMES) or entry.lower().endswith(".pem")
+    for name in roots:
+        staging = name.startswith("staging_dir/")
+        for parent, dirs, files in os.walk(root / name, followlinks=False, onerror=onerror):
+            for entry in (*dirs, *files):
+                if not excluded(entry):
+                    continue
+                path = Path(parent) / entry
+                relative = str(path.relative_to(root))
+                if verified_public_ca(path, relative):
+                    allowed_ca = True
+                    continue
+                st = path.lstat()
+                # An excluded regular file with another hard link could have
+                # an innocent-looking sibling name elsewhere in the archive.
+                # Refuse rather than cache an alias of an excluded asset.
+                if stat.S_ISREG(st.st_mode) and st.st_nlink != 1:
+                    denied.add("excluded file has hard-link aliases")
+                # Keep the original generic patterns, except PEM paths whose
+                # exact literal exclusions are required to permit the certified
+                # CA bundle. Do not follow symbolic links or allow hard links.
+                if entry.lower().endswith(".pem"):
+                    literal.append(relative)
+                if staging or restoring:
+                    if relative == PUBLIC_CA_PATH:
+                        denied.add("public CA path failed exact digest/type check")
+                    elif entry.lower().endswith(".pem"):
+                        denied.add("unapproved PEM")
+                    else:
+                        denied.add("excluded credential/signing/asset name")
+            dirs[:] = [entry for entry in dirs if not excluded(entry)]
+    if denied:
+        raise ValueError("staged runtime contains excluded asset; cache refused (" +
+                         "; ".join(sorted(denied)) + ")")
+    if allowed_ca:
+        print("Verified public LibreSSL CA bundle at fixed host runtime path")
+    return literal
 
 
 def matched(name, patterns):
@@ -35,15 +99,9 @@ def matched(name, patterns):
 
 
 def cache_exclusions(root, roots):
-    # Secret-like names are excluded from every archive. In staged host or
-    # toolchain runtime trees an omitted asset could invalidate already-built
-    # stamps: refuse the entire save instead, leaving a future cold build.
-    for name in roots:
-        if not name.startswith("staging_dir/"):
-            continue
-        for _, dirs, files in os.walk(root / name, followlinks=False):
-            if any(matched(entry, SECRET_NAMES) for entry in (*dirs, *files)):
-                raise ValueError("staged runtime contains excluded asset; cache save refused")
+    # No basename wildcard is relaxed for another path. Enumerate literal
+    # disallowed PEM paths (including directories, hidden files, and links).
+    pem_paths = scan_exclusions(root, roots)
 
     # Assembly paths are valid names for *host tools* (apk-mkndx for example).
     # Only omit them within the explicitly allowlisted target library roots.
@@ -58,11 +116,12 @@ def cache_exclusions(root, roots):
                 return entry != "ipkg-install" and matched(entry, TARGET_ASSEMBLY)
             for entry in (*dirs, *files):
                 if excluded(entry):
-                    assembly_paths.append(glob.escape(str((Path(parent) / entry).relative_to(root))))
+                    assembly_paths.append(str((Path(parent) / entry).relative_to(root)))
             dirs[:] = [entry for entry in dirs if not excluded(entry)]
     # Tar's matching mode applies to subsequent exclude patterns.
-    return ([f"--exclude={x}" for x in SECRET_NAMES] +
-            ["--anchored"] + [f"--exclude={x}" for x in sorted(assembly_paths)])
+    return ([f"--exclude={x}" for x in SECRET_NAMES if x != "*.pem"] +
+            ["--anchored", "--no-wildcards"] +
+            [f"--exclude={x}" for x in sorted(set(assembly_paths + pem_paths))])
 
 
 
@@ -285,6 +344,7 @@ def restore_local(root, folder, scratch, key, kind, chunk_bytes=CHUNK):
          "--no-same-permissions"],
     ])
     verify_tree(stage, roots)
+    scan_exclusions(stage, roots, restoring=True)
     backup = scratch / "backup"
     backup.mkdir()
     install(root, stage, backup, roots)

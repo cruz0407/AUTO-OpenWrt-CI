@@ -1,5 +1,7 @@
 import importlib.util
 import json
+import os
+import shutil
 from pathlib import Path
 import tempfile
 import unittest
@@ -91,6 +93,85 @@ class CacheTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "staged runtime"):
             self.pack()
         self.assertFalse(any(self.out.iterdir()))
+
+    def test_ca_path_unknown_digest_or_link_is_refused(self):
+        ca = file(self.root, cache.PUBLIC_CA_PATH, "unknown certificate bytes")
+        for mode in ("modified", "symlink", "hardlink", "directory"):
+            with self.subTest(mode=mode):
+                if ca.is_dir():
+                    ca.rmdir()
+                elif ca.exists() or ca.is_symlink():
+                    ca.unlink()
+                if mode == "modified":
+                    ca.write_text("unknown certificate bytes")
+                elif mode == "symlink":
+                    source = file(self.root, "fixture-trusted-copy", "public fixture")
+                    ca.symlink_to(source)
+                elif mode == "hardlink":
+                    source = file(self.root, "fixture-trusted-copy", "public fixture")
+                    os.link(source, ca)
+                else:
+                    ca.mkdir()
+                # Even matching bytes are insufficient for a symbolic/hard link.
+                expected = cache.hash_file(self.root/"fixture-trusted-copy") if (self.root/"fixture-trusted-copy").exists() else "b"*64
+                with patch.object(cache, "PUBLIC_CA_SHA256", {expected}):
+                    with self.assertRaisesRegex(ValueError, "public CA path failed exact digest/type check"):
+                        self.pack()
+                self.assertFalse(any(self.out.iterdir()))
+
+    def test_pem_literal_exclusion_and_fixed_path_allowance(self):
+        content = "simulated public fixture"
+        ca = file(self.root, cache.PUBLIC_CA_PATH, content)
+        for secret in (
+            "build_dir/host/cert.pem",
+            "build_dir/host/private.PEM",
+            "build_dir/host/private[foo].pem",
+            "build_dir/host/with\\backslash.pem",
+            "build_dir/host/path.pem/inside",
+            "build_dir/host/key-build.pem",
+            "build_dir/host/private.key",
+            "build_dir/host/.ssh/id_ed25519",
+        ):
+            file(self.root, secret, "private fixture")
+        with patch.object(cache, "PUBLIC_CA_SHA256", {cache.hash_file(ca)}):
+            self.pack()
+            self.restore()
+        self.assertEqual((self.live/cache.PUBLIC_CA_PATH).read_text(), content)
+        self.assertFalse((self.live/"build_dir/host/cert.pem").exists())
+        self.assertFalse((self.live/"build_dir/host/private.PEM").exists())
+        self.assertFalse((self.live/"build_dir/host/private[foo].pem").exists())
+        self.assertFalse((self.live/"build_dir/host/with\\backslash.pem").exists())
+        self.assertFalse((self.live/"build_dir/host/path.pem").exists())
+        self.assertFalse((self.live/"build_dir/host/key-build.pem").exists())
+        self.assertFalse((self.live/"build_dir/host/private.key").exists())
+        self.assertFalse((self.live/"build_dir/host/.ssh").exists())
+
+    def test_same_bytes_wrong_staged_path_and_no_sensitive_diagnostics(self):
+        ca = file(self.root, cache.PUBLIC_CA_PATH, "public fixture")
+        file(self.root, "staging_dir/host/etc/secret_name_do_not_log.pem", ca.read_text())
+        with patch.object(cache, "PUBLIC_CA_SHA256", {cache.hash_file(ca)}):
+            with self.assertRaisesRegex(ValueError, "unapproved PEM") as err:
+                self.pack()
+        self.assertNotIn("secret_name_do_not_log", str(err.exception))
+        self.assertFalse(any(self.out.iterdir()))
+
+    def test_excluded_hardlink_cannot_leak_under_innocuous_alias(self):
+        secret = file(self.root, "build_dir/host/secret.pem", "private fixture")
+        os.link(secret, secret.with_name("innocent-looking.txt"))
+        with self.assertRaisesRegex(ValueError, "excluded file has hard-link aliases"):
+            self.pack()
+        self.assertFalse(any(self.out.iterdir()))
+
+    def test_restored_ca_digest_is_checked_independently(self):
+        ca = file(self.root, cache.PUBLIC_CA_PATH, "public fixture")
+        with patch.object(cache, "PUBLIC_CA_SHA256", {cache.hash_file(ca)}):
+            self.pack()
+        # Without the reviewed digest the valid archive itself is rejected;
+        # the previous active tree remains unchanged.
+        with self.assertRaisesRegex(ValueError, "public CA path failed exact digest/type check"):
+            self.restore()
+        self.assertFalse((self.live/cache.PUBLIC_CA_PATH).exists())
+        self.assertTrue((self.live/"staging_dir/host/preflight").is_file())
 
     def test_base_only(self):
         self.pack("base")
