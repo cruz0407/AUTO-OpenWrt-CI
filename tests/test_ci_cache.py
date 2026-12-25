@@ -1,4 +1,6 @@
 import importlib.util
+import io
+import tarfile
 import json
 import os
 import shutil
@@ -182,6 +184,117 @@ class CacheTest(unittest.TestCase):
             self.restore()
         self.assertFalse((self.live/cache.PUBLIC_CA_PATH).exists())
         self.assertTrue((self.live/"staging_dir/host/preflight").is_file())
+
+    def cmake_fixture(self, *, duplicate=False, member_type=tarfile.REGTYPE):
+        path = file(self.root, cache.CMAKE_PFX_PATH, "reviewed public fixture")
+        source = self.root/cache.CMAKE_PFX_SOURCE
+        with tarfile.open(source, "w:gz") as archive:
+            for _ in range(2 if duplicate else 1):
+                member = tarfile.TarInfo(cache.CMAKE_PFX_MEMBER)
+                member.type = member_type
+                if member_type == tarfile.REGTYPE:
+                    data = path.read_bytes()
+                    member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
+                else:
+                    member.linkname = "other-member"
+                    archive.addfile(member)
+        return path, source
+
+    def test_public_cmake_template_base_only_is_omitted_never_restored(self):
+        path, source = self.cmake_fixture()
+        with patch.object(cache, "CMAKE_PFX_SOURCE_SHA256", cache.hash_file(source)):
+            with self.assertRaisesRegex(ValueError, "staging:host:P05"):
+                self.pack("full")
+            self.assertFalse(any(self.out.iterdir()))
+            self.pack("base")
+            self.restore("base")
+        self.assertTrue(path.is_file())
+        self.assertFalse((self.live/cache.CMAKE_PFX_PATH).exists())
+        self.assertTrue((self.live/"staging_dir/host/bin/make").is_file())
+        self.assertFalse((self.live/"dl").exists())
+
+    def test_public_cmake_template_wrong_bytes_or_archive_refused(self):
+        path, source = self.cmake_fixture()
+        with self.assertRaisesRegex(ValueError, "staging:host:P05"):
+            self.pack("base")
+        with patch.object(cache, "CMAKE_PFX_SOURCE_SHA256", cache.hash_file(source)):
+            path.write_text("unapproved content")
+            with self.assertRaisesRegex(ValueError, "staging:host:P05"):
+                self.pack("base")
+            path.write_text("reviewed public fixture")
+            source.unlink()
+            with self.assertRaisesRegex(ValueError, "staging:host:P05"):
+                self.pack("base")
+        self.assertFalse(any(self.out.iterdir()))
+
+    def test_public_cmake_template_refuses_other_pfx_and_alias(self):
+        path, source = self.cmake_fixture()
+        with patch.object(cache, "CMAKE_PFX_SOURCE_SHA256", cache.hash_file(source)):
+            wrong = file(self.root, "staging_dir/host/private/SENTINEL.pfx", path.read_text())
+            with self.assertRaisesRegex(ValueError, "staging:host:P05") as err:
+                self.pack("base")
+            self.assertNotIn("SENTINEL", str(err.exception))
+            wrong.unlink()
+            os.link(path, path.with_name("innocent.txt"))
+            with self.assertRaisesRegex(ValueError, "excluded file has hard-link aliases"):
+                self.pack("base")
+        self.assertFalse(any(self.out.iterdir()))
+
+    def test_public_cmake_template_rejects_links_and_ancestor_symlinks(self):
+        path, source = self.cmake_fixture()
+        with patch.object(cache, "CMAKE_PFX_SOURCE_SHA256", cache.hash_file(source)):
+            other = path.with_name("fixture.txt")
+            path.rename(other)
+            path.symlink_to(other)
+            self.assertFalse(cache.verified_cmake_pfx_omission(self.root, cache.CMAKE_PFX_PATH))
+            with self.assertRaisesRegex(ValueError, "staging:host:P05"):
+                self.pack("base")
+            path.unlink()
+            other.rename(path)
+            actual = path.parent.with_name("actual")
+            path.parent.rename(actual)
+            path.parent.symlink_to(actual)
+            self.assertFalse(cache.verified_cmake_pfx_omission(self.root, cache.CMAKE_PFX_PATH))
+            with self.assertRaisesRegex(ValueError, "staging:host:P05"):
+                self.pack("base")
+            path.parent.unlink()
+            actual.rename(path.parent)
+            elsewhere = source.with_name("fixture.tar.gz")
+            source.rename(elsewhere)
+            source.symlink_to(elsewhere)
+            with self.assertRaisesRegex(ValueError, "staging:host:P05"):
+                self.pack("base")
+            source.unlink()
+            os.link(elsewhere, source)
+            with self.assertRaisesRegex(ValueError, "staging:host:P05"):
+                self.pack("base")
+        self.assertFalse(any(self.out.iterdir()))
+
+    def test_public_cmake_template_rejects_duplicate_or_linked_members(self):
+        for kwargs in ({"duplicate": True}, {"member_type": tarfile.SYMTYPE},
+                       {"member_type": tarfile.LNKTYPE}):
+            with self.subTest(kwargs=kwargs):
+                _, source = self.cmake_fixture(**kwargs)
+                with patch.object(cache, "CMAKE_PFX_SOURCE_SHA256", cache.hash_file(source)):
+                    with self.assertRaisesRegex(ValueError, "staging:host:P05"):
+                        self.pack("base")
+                self.assertFalse(any(self.out.iterdir()))
+
+    def test_restore_never_allows_even_reviewed_cmake_pfx(self):
+        _, source = self.cmake_fixture()
+        with patch.object(cache, "CMAKE_PFX_SOURCE_SHA256", cache.hash_file(source)):
+            # Simulate an archive that violates the producer's PFX exclusion.
+            def malicious_exclusions(root, roots, *, base_save=False):
+                return [x for x in original(root, roots, base_save=base_save)
+                        if x != "--exclude=*.pfx"]
+            original = cache.cache_exclusions
+            with patch.object(cache, "cache_exclusions", malicious_exclusions):
+                self.pack("base")
+            with self.assertRaisesRegex(ValueError, "staging:host:P05"):
+                self.restore("base")
+        self.assertTrue((self.live/"staging_dir/host/preflight").is_file())
+        self.assertFalse((self.live/cache.CMAKE_PFX_PATH).exists())
 
     def test_base_only(self):
         self.pack("base")

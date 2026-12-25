@@ -2,6 +2,7 @@
 """Immutable, best-effort GHCR cache for the exact compatible OpenWrt build."""
 import argparse
 import hashlib
+import io
 import fnmatch
 import json
 import os
@@ -11,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import tarfile
 
 SCHEMA = 2
 CHUNK = 1024 * 1024 * 1024
@@ -37,6 +39,60 @@ PUBLIC_CA_SHA256 = {
     "b1ea0cc9d7678ddaa38e3f45655a6f5f0771328dc464245ef94cc8a93a69a209",  # ImmortalWrt LibreSSL 4.2.1
 }
 
+# CMake 4.2.0 (ImmortalWrt 8ad73ba) installs its Windows-only templates
+# even on Linux. This exception ONLY allows a base scan to omit the fixed
+# public upstream fixture; the generic *.pfx tar exclusion and restoration
+# rejection are deliberately unchanged.
+CMAKE_PFX_PATH = "staging_dir/host/share/cmake-4.2/Templates/Windows/Windows_TemporaryKey.pfx"
+CMAKE_PFX_SOURCE = "dl/cmake-4.2.0.tar.gz"
+CMAKE_PFX_MEMBER = "cmake-4.2.0/Templates/Windows/Windows_TemporaryKey.pfx"
+CMAKE_PFX_SOURCE_SHA256 = "4104e94657d247c811cb29985405a360b78130b5d51e7f6daceb2447830bd579"
+
+
+def read_single_regular_file(root, path, limit):
+    # The path is a fixed, root-relative constant. Check each ancestor
+    # without following symlinks and reject hard-linked final files.
+    for parent in path.parents:
+        if parent != root and root not in parent.parents:
+            break
+        if not stat.S_ISDIR(parent.lstat().st_mode):
+            raise ValueError("unsafe public fixture ancestor")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not 0 < st.st_size <= limit:
+            raise ValueError("unsafe public fixture")
+        data = stream.read(limit+1)
+        final = os.fstat(stream.fileno())
+        if len(data) != st.st_size or final.st_nlink != 1 or final.st_size != st.st_size:
+            raise ValueError("unstable public fixture")
+        return data
+
+
+def verified_cmake_pfx_omission(root, relative):
+    if relative != CMAKE_PFX_PATH:
+        return False
+    path, source = root / CMAKE_PFX_PATH, root / CMAKE_PFX_SOURCE
+    try:
+        # Bound both file inputs; the approved archive is under 12 MiB.
+        candidate = read_single_regular_file(root, path, 1024 * 1024)
+        # Verify the exact archive bytes, then parse those same bytes in
+        # memory. Never extract untrusted paths or report rejected contents.
+        source_bytes = read_single_regular_file(root, source, 32 * 1024 * 1024)
+        if hashlib.sha256(source_bytes).hexdigest() != CMAKE_PFX_SOURCE_SHA256:
+            return False
+        with tarfile.open(fileobj=io.BytesIO(source_bytes), mode="r:gz") as archive:
+            members = [m for m in archive.getmembers() if m.name == CMAKE_PFX_MEMBER]
+            if len(members) != 1 or not members[0].isfile() or members[0].size != len(candidate):
+                return False
+            stream = archive.extractfile(members[0])
+            if stream is None:
+                return False
+            with stream:
+                return candidate == stream.read()
+    except (OSError, EOFError, ValueError, tarfile.TarError):
+        return False
+
 
 def verified_public_ca(path, relative):
     if relative != PUBLIC_CA_PATH:
@@ -47,10 +103,11 @@ def verified_public_ca(path, relative):
     return hash_file(path) in PUBLIC_CA_SHA256
 
 
-def scan_exclusions(root, roots, *, restoring=False):
+def scan_exclusions(root, roots, *, restoring=False, base_save=False):
     """Do not print arbitrary paths, file bytes or hashes of rejected assets."""
     literal = []
     allowed_ca = False
+    omitted_cmake_pfx = False
     denied = set()
     classes = set()
     def onerror(exc):
@@ -65,6 +122,9 @@ def scan_exclusions(root, roots, *, restoring=False):
                     continue
                 path = Path(parent) / entry
                 relative = str(path.relative_to(root))
+                if base_save and not restoring and verified_cmake_pfx_omission(root, relative):
+                    omitted_cmake_pfx = True
+                    continue
                 if verified_public_ca(path, relative):
                     allowed_ca = True
                     continue
@@ -100,6 +160,8 @@ def scan_exclusions(root, roots, *, restoring=False):
                          "; ".join(sorted(denied)) + "); classes=" + ",".join(sorted(classes)))
     if allowed_ca:
         print("Verified public LibreSSL CA bundle at fixed host runtime path")
+    if omitted_cmake_pfx:
+        print("Verified public CMake Windows template omitted from base cache")
     return literal
 
 
@@ -107,10 +169,10 @@ def matched(name, patterns):
     return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
 
 
-def cache_exclusions(root, roots):
+def cache_exclusions(root, roots, *, base_save=False):
     # No basename wildcard is relaxed for another path. Enumerate literal
     # disallowed PEM paths (including directories, hidden files, and links).
-    pem_paths = scan_exclusions(root, roots)
+    pem_paths = scan_exclusions(root, roots, base_save=base_save)
 
     # Assembly paths are valid names for *host tools* (apk-mkndx for example).
     # Only omit them within the explicitly allowlisted target library roots.
@@ -218,7 +280,7 @@ def pipeline(commands, **kwargs):
 
 def pack(root, out, key, kind, chunk_bytes=CHUNK):
     roots = checked_roots(roots_from(root, kind), kind)
-    excludes = cache_exclusions(root, roots)
+    excludes = cache_exclusions(root, roots, base_save=kind == "base")
     # Download inputs are always fetched and fingerprinted afresh; never
     # archive dl/ (including mutable filenames or arbitrary private data).
     pipeline([
