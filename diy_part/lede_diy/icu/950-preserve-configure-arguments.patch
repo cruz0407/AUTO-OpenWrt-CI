@@ -1,0 +1,7 @@
+--- a/runConfigureICU
++++ b/runConfigureICU
+@@ -449,3 +449,3 @@
+ echo
+-if $configure $OPTS $@
++if "$configure" $OPTS "$@"
+ then

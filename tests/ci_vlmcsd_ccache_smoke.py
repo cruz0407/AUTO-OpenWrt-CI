@@ -37,6 +37,17 @@ def main():
         active=t/"package/feeds/lienol/vlmcsd"
         active.parent.mkdir(parents=True)
         active.symlink_to(linked,target_is_directory=True)
+        # The final DIY entry point also installs the scoped ICU fix.
+        # Its real recipe and source are exercised by ci_icu_ccache_smoke.sh.
+        icu=t/"feeds/packages/libs/icu"
+        icu.mkdir(parents=True)
+        (icu/"Makefile").write_text(
+            "PKG_NAME:=icu4c\nMAJOR_VERSION:=72\nMINOR_VERSION:=1\n"
+            "PKG_HASH:=a2d2d38217092a7ed56635e34467f92f976b370e20182ad325edea6681a71d68\n"
+        )
+        icu_active=t/"package/feeds/packages/icu"
+        icu_active.parent.mkdir(parents=True)
+        icu_active.symlink_to(icu,target_is_directory=True)
         recipe=linked/"Makefile"
         original=recipe.read_bytes()
         for _ in range(2):

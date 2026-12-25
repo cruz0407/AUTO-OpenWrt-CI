@@ -19,6 +19,7 @@ fi
 # vlmcsd svn1113 的编译器显示字符串必须兼容 CC="ccache <compiler>"。
 # 只修当前 Lienol 源码配方；目标包和 ccache 仍然启用。
 bash "$(dirname "$0")/vlmcsd/setup.sh" || exit 1
+bash "$(dirname "$0")/icu/setup.sh" || exit 1
 
 echo "DIY Part3: 无需额外操作（占位）"
 echo "DIY Part3 完成！"
