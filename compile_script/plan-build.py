@@ -25,6 +25,8 @@ def affected(path):
     # may ship in the image; do not glob-ignore Markdown across the repository.
     if path in ("README.md", "README-en.md", "configs/seed/seed.md", "docs/ci-cache.md"):
         return ()
+    if path.startswith("devices/r66s/") or path == ".github/workflows/build-r66s.yml":
+        return ()
     for p in PLATFORMS:
         v = platform(p)["value"]
         if path in (v["CONFIG_FILE"], v["SEED_CONFIG"], v["DEPENDENCE"]) or path.startswith(f"diy_part/{p}_diy/"):

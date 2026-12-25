@@ -1,0 +1,132 @@
+name: FastRhino R66S
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 19 * * *'
+  push:
+    branches: [master]
+    paths: ['devices/r66s/**', '.github/workflows/build-r66s.yml']
+permissions:
+  contents: read
+jobs:
+  firmware:
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: lede
+            repo: coolsnowwolf/lede
+            branch: master
+            ethernet: kmod-r8125-rss
+            profile: fastrhino_r66s
+          - distro: immortalwrt
+            repo: immortalwrt/immortalwrt
+            branch: openwrt-25.12
+            ethernet: kmod-r8125
+            profile: lunzn_fastrhino-r66s
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install compiler dependencies
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get update
+          sudo apt-get install -y $(cat diy_part/${{ matrix.distro }}_dependence)
+      - name: Configure and download device inputs
+        env:
+          DISTRO: ${{ matrix.distro }}
+          SOURCE: ${{ matrix.repo }}
+          BRANCH: ${{ matrix.branch }}
+          ETHERNET: ${{ matrix.ethernet }}
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          git clone --depth 1 -b "$BRANCH" "https://github.com/$SOURCE" openwrt
+          cd openwrt
+          bash "../diy_part/${DISTRO}_diy/diy-part1.sh"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          bash ../diy_part/mihomo/setup.sh
+          if [[ "$DISTRO" == immortalwrt ]]; then
+            python3 ../diy_part/immortalwrt_diy/fix-luci-apk-versions.py
+            python3 ../diy_part/immortalwrt_diy/fix-file-ownership.py
+          fi
+          sed -i 's/GOTOOLCHAIN=local/GOTOOLCHAIN=auto/' feeds/packages/lang/golang/golang-package.mk
+          grep -q GOTOOLCHAIN=auto feeds/packages/lang/golang/golang-package.mk
+          printf '%s\n' CONFIG_TARGET_rockchip=y CONFIG_TARGET_rockchip_armv8=y "CONFIG_TARGET_rockchip_armv8_DEVICE_${PROFILE}=y" CONFIG_PACKAGE_luci=y CONFIG_PACKAGE_luci-i18n-base-zh-cn=y CONFIG_TARGET_ROOTFS_SQUASHFS=y CONFIG_JSON_OVERVIEW_IMAGE_INFO=y > .config
+          # Carry userland LuCI choices, never x86 hardware, boot settings, or GHFU.
+          grep -E '^CONFIG_PACKAGE_luci-(app|theme|i18n)-[^=]+=y$' "../configs/x86_64-${DISTRO}.config" | grep -Ev '(ghfu|dockerman|openclash|material3)' | sort -u > ../r66s-luci.intent
+          cat ../r66s-luci.intent >> .config
+          apps=(nikki clashoo mihomo filebrowser zerotier luci-app-{nikki,clashoo,fchomo,filebrowser,zerotier} luci-i18n-{nikki,clashoo,fchomo,filebrowser,zerotier}-zh-cn)
+          printf 'CONFIG_PACKAGE_%s=y\n' "${apps[@]}" >> .config
+          echo 'CONFIG_TARGET_ROOTFS_PARTSIZE=1024' >> .config
+          bash "../diy_part/${DISTRO}_diy/diy-part3.sh"
+          bash ../compile_script/compiler-cache.sh enable
+          make defconfig
+          grep -Fx CONFIG_CCACHE=y .config
+          grep -Fx 'CONFIG_CCACHE_DIR=""' .config
+          grep -Fvx -f .config ../r66s-luci.intent > ../r66s-unavailable.txt || test "$?" -eq 1
+          for app in "${apps[@]}"; do grep -Fx "CONFIG_PACKAGE_${app}=y" .config; done
+          grep -Fx "CONFIG_TARGET_rockchip_armv8_DEVICE_${PROFILE}=y" .config
+          grep -Fx 'CONFIG_TARGET_ARCH_PACKAGES="aarch64_generic"' .config
+          python3 ../compile_script/package-preflight.py check --intent ../r66s-luci.intent --require "${apps[@]}" "$ETHERNET" kmod-gpio-button-hotplug
+          make -j"$(nproc)" download
+      - name: Fingerprint exact R66S compiler cache inputs
+        id: cc_key
+        if: github.ref == 'refs/heads/master'
+        continue-on-error: true
+        working-directory: openwrt
+        run: python3 ../devices/r66s/cache-key.py '${{ matrix.distro }}' '${{ matrix.profile }}'
+      - name: Restore device compiler objects
+        if: steps.cc_key.outcome == 'success'
+        id: cc_restore
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: openwrt/.ccache
+          key: cc-r66s-v1-${{ steps.cc_key.outputs.key }}
+      - name: Initialize compiler cache counters
+        working-directory: openwrt
+        run: bash ../compile_script/compiler-cache.sh init
+      - name: Build device firmware
+        env:
+          ETHERNET: ${{ matrix.ethernet }}
+          PROFILE: ${{ matrix.profile }}
+        working-directory: openwrt
+        run: |
+          apps=(nikki clashoo mihomo filebrowser zerotier luci-app-{nikki,clashoo,fchomo,filebrowser,zerotier} luci-i18n-{nikki,clashoo,fchomo,filebrowser,zerotier}-zh-cn)
+          make CCACHE_COMPILERCHECK=content -j"$(nproc)"
+          python3 ../compile_script/package-preflight.py manifest "bin/targets/rockchip/armv8/"*"-rockchip-armv8-${PROFILE}.manifest" --require "${apps[@]}" "$ETHERNET" kmod-gpio-button-hotplug
+          python3 ../devices/r66s/verify.py bin/targets/rockchip/armv8 "$PROFILE" ../out
+          cp ../r66s-unavailable.txt ../out/unavailable-luci-options.txt
+          (cd ../out && sha256sum unavailable-luci-options.txt >> sha256sums)
+      - name: Report device compiler cache statistics
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        working-directory: openwrt
+        run: bash ../compile_script/compiler-cache.sh stats
+      - name: Upload verified device firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: r66s-${{ matrix.distro }}-${{ github.run_id }}-a${{ github.run_attempt }}
+          path: out/
+          if-no-files-found: error
+      - name: Publish dedicated device release
+        uses: softprops/action-gh-release@v2
+        with:
+          target_commitish: ${{ github.sha }}
+          tag_name: r${{ github.run_id }}-a${{ github.run_attempt }}-${{ matrix.distro }}-r66s
+          name: FastRhino R66S ${{ matrix.distro }} (run ${{ github.run_number }})
+          make_latest: false
+          fail_on_unmatched_files: true
+          files: out/*
+      - name: Save verified device compiler objects
+        if: success() && steps.cc_key.outcome == 'success' && steps.cc_restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: openwrt/.ccache
+          key: cc-r66s-v1-${{ steps.cc_key.outputs.key }}
