@@ -106,6 +106,10 @@ jobs:
           python3 ../compile_script/package-preflight.py manifest "bin/targets/rockchip/armv8/"*"-rockchip-armv8-${PROFILE}.manifest" --require "${apps[@]}" "$ETHERNET" kmod-gpio-button-hotplug
           python3 ../devices/r66s/verify.py bin/targets/rockchip/armv8 "$PROFILE" ../out
           cp ../r66s-unavailable.txt ../out/unavailable-luci-options.txt
+          # GitHub Releases reject zero-byte assets. Preserve the list when nonempty.
+          if [[ ! -s ../out/unavailable-luci-options.txt ]]; then
+            printf '%s\n' 'No unavailable inherited LuCI options.' > ../out/unavailable-luci-options.txt
+          fi
           (cd ../out && sha256sum unavailable-luci-options.txt >> sha256sums)
       - name: Report device compiler cache statistics
         if: ${{ !cancelled() }}
