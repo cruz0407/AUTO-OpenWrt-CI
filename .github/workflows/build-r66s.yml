@@ -98,7 +98,11 @@ jobs:
         working-directory: openwrt
         run: |
           apps=(nikki clashoo mihomo filebrowser zerotier luci-app-{nikki,clashoo,fchomo,filebrowser,zerotier} luci-i18n-{nikki,clashoo,fchomo,filebrowser,zerotier}-zh-cn)
-          make CCACHE_COMPILERCHECK=content -j"$(nproc)"
+          if [[ "${{ matrix.distro }}" == lede ]]; then
+            python3 ../devices/r66s/build-lede.py "$(nproc)"
+          else
+            make CCACHE_COMPILERCHECK=content -j"$(nproc)"
+          fi
           python3 ../compile_script/package-preflight.py manifest "bin/targets/rockchip/armv8/"*"-rockchip-armv8-${PROFILE}.manifest" --require "${apps[@]}" "$ETHERNET" kmod-gpio-button-hotplug
           python3 ../devices/r66s/verify.py bin/targets/rockchip/armv8 "$PROFILE" ../out
           cp ../r66s-unavailable.txt ../out/unavailable-luci-options.txt
