@@ -52,6 +52,7 @@ def scan_exclusions(root, roots, *, restoring=False):
     literal = []
     allowed_ca = False
     denied = set()
+    classes = set()
     def onerror(exc):
         raise ValueError("cache asset inventory unreadable; refusing archive")
     def excluded(entry):
@@ -78,6 +79,14 @@ def scan_exclusions(root, roots, *, restoring=False):
                 # CA bundle. Do not follow symbolic links or allow hard links.
                 if entry.lower().endswith(".pem"):
                     literal.append(relative)
+                if staging or restoring or (stat.S_ISREG(st.st_mode) and st.st_nlink != 1):
+                    area = ("staging" if staging else "build") + ":" + (
+                        "hostpkg" if name.endswith("/hostpkg") else "host" if name.endswith("/host")
+                        else "toolchain" if "/toolchain-" in name else "library")
+                    # Only source-controlled labels; never print a matched entry or its path.
+                    pattern = next(("P%02d" % i for i, p in enumerate(SECRET_NAMES, 1)
+                                    if fnmatch.fnmatchcase(entry, p)), "PEM-casefold")
+                    classes.add(area + ":" + pattern)
                 if staging or restoring:
                     if relative == PUBLIC_CA_PATH:
                         denied.add("public CA path failed exact digest/type check")
@@ -88,7 +97,7 @@ def scan_exclusions(root, roots, *, restoring=False):
             dirs[:] = [entry for entry in dirs if not excluded(entry)]
     if denied:
         raise ValueError("staged runtime contains excluded asset; cache refused (" +
-                         "; ".join(sorted(denied)) + ")")
+                         "; ".join(sorted(denied)) + "); classes=" + ",".join(sorted(classes)))
     if allowed_ca:
         print("Verified public LibreSSL CA bundle at fixed host runtime path")
     return literal

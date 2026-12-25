@@ -155,6 +155,16 @@ class CacheTest(unittest.TestCase):
         self.assertNotIn("secret_name_do_not_log", str(err.exception))
         self.assertFalse(any(self.out.iterdir()))
 
+    def test_refusal_summary_uses_only_fixed_labels(self):
+        for entry in ("credentials", "signing_key_SENTINEL", "SENSITIVE.key", "SENSITIVE.PEM"):
+            file(self.root, "staging_dir/host/PRIVATE/" + entry, "NONPUBLIC")
+        with self.assertRaises(ValueError) as err:
+            self.pack()
+        self.assertEqual(str(err.exception).split("; classes=")[1],
+                         "staging:host:P02,staging:host:P06,staging:host:P17,staging:host:PEM-casefold")
+        for marker in ("SENTINEL", "SENSITIVE", "PRIVATE", "NONPUBLIC"):
+            self.assertNotIn(marker, str(err.exception))
+
     def test_excluded_hardlink_cannot_leak_under_innocuous_alias(self):
         secret = file(self.root, "build_dir/host/secret.pem", "private fixture")
         os.link(secret, secret.with_name("innocent-looking.txt"))
