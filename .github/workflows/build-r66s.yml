@@ -88,10 +88,14 @@ jobs:
         with:
           path: openwrt/.ccache
           key: cc-r66s-v1-${{ steps.cc_key.outputs.key }}
+          restore-keys: |
+            cc-r66s-v1-${{ steps.cc_key.outputs.key }}-failed-
       - name: Initialize compiler cache counters
+        id: cc_init
         working-directory: openwrt
         run: bash ../compile_script/compiler-cache.sh init
       - name: Build device firmware
+        id: device_build
         env:
           ETHERNET: ${{ matrix.ethernet }}
           PROFILE: ${{ matrix.profile }}
@@ -116,6 +120,26 @@ jobs:
         continue-on-error: true
         working-directory: openwrt
         run: bash ../compile_script/compiler-cache.sh stats
+      # Only completed compiler objects, not a failed build tree. A distinct
+      # immutable checkpoint leaves the successful exact key available.
+      - name: Check failed build compiler cache directory
+        if: failure() && !cancelled() && github.ref == 'refs/heads/master' && steps.cc_key.outcome == 'success' && steps.cc_init.outcome == 'success' && steps.device_build.outcome == 'failure' && steps.cc_restore.outputs.cache-hit != 'true'
+        id: cc_failed_check
+        continue-on-error: true
+        working-directory: openwrt
+        run: |
+          [[ -d .ccache && ! -L .ccache ]]
+          # Cache only regular files/directories, not links or special files.
+          unsupported=$(find .ccache \( \( ! -type f ! -type d \) -o \( -type f -links +1 \) \) -print -quit)
+          sample=$(find .ccache -type f -print -quit)
+          [[ -z "$unsupported" && -n "$sample" ]]
+      - name: Preserve failed build compiler objects
+        if: failure() && !cancelled() && steps.cc_failed_check.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: openwrt/.ccache
+          key: cc-r66s-v1-${{ steps.cc_key.outputs.key }}-failed-${{ github.run_id }}-a${{ github.run_attempt }}
       - name: Upload verified device firmware
         uses: actions/upload-artifact@v4
         with:
