@@ -82,6 +82,57 @@ class Diagnostic(unittest.TestCase):
                 self.assertIn(b"PRIVATE-STDERR-ssl", contents)
                 self.assertIn("file or header missing at ngx_event_openssl.c:27 (openssl/ssl.h)", mod.summaries(log))
 
+    def test_configure_known_and_benign(self):
+        ignored = b'./configure: error: ignoring invalid option "--token=PRIVATE_TOKEN"'
+        self.assertEqual(self.report(ignored),
+                         ["failed; no recognized compiler/configure diagnostic in retained window"])
+        for error, label in (
+            (b"SSL modules require the OpenSSL library.", "configure could not use OpenSSL"),
+            (b"the HTTP rewrite module requires the PCRE library.", "configure could not use PCRE"),
+            (b"the HTTP gzip module requires the zlib library.", "configure could not use zlib"),
+            (b"the invalid value in --with-ld-opt=PRIVATE_PATH", "configure rejected linker flags"),
+            (b"no /PRIVATE_PATH/nginx-ubus-module/config was found", "configure missing ubus module metadata"),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(self.report(ignored + b"\n./configure: error: " + error), [label])
+
+    def test_warning_categories_and_privacy(self):
+        rows = b"\n".join([
+            b"/PRIVATE_PATH/nginx-naxsi/naxsi_src/naxsi_utils.c:381:7: error: PRIVATE_MESSAGE [-Werror=stringop-overflow=]",
+            b"/PRIVATE_PATH/nginx-naxsi/naxsi_src/naxsi_utils.c:385:5: error: PRIVATE_MESSAGE [-Werror=stringop-overflow=]",
+            b"/PRIVATE_PATH/nginx-naxsi/naxsi_src/naxsi_skeleton.c:417:3: error: PRIVATE_MESSAGE [-Werror=stringop-truncation]",
+            b"/PRIVATE_PATH/nginx-ubus-module/src/ngx_http_ubus_module.c:114:12: error: PRIVATE_MESSAGE [-Werror=pointer-sign]",
+            b"/PRIVATE_PATH/nginx-ubus-module/src/ngx_http_ubus_module.c:180:9: error: PRIVATE_MESSAGE [-Werror=unused-variable]",
+            b"/PRIVATE_PATH/nginx-ubus-module/src/ngx_http_ubus_module.c:292:1: error: PRIVATE_MESSAGE [-Werror=return-type]",
+            b"/PRIVATE_PATH/libubox/utils.h:126:31: error: PRIVATE_MESSAGE [-Werror=pointer-arith]",
+            b"/PRIVATE_PATH/libubox/blob.h:246:18: error: PRIVATE_MESSAGE [-Werror=sign-compare]",
+            b"/PRIVATE_PATH/ngx_private_token.c:111:1: error: PRIVATE_MESSAGE [-Werror=invalid-secret-option]",
+        ])
+        output = self.report(rows)
+        self.assertEqual(output, [
+            "compiler rejected potential string overflow at naxsi_utils.c:381",
+            "compiler rejected potentially truncated string at naxsi_skeleton.c:417",
+            "compiler rejected differing pointer signedness at ngx_http_ubus_module.c:114",
+            "compiler rejected unused variable at ngx_http_ubus_module.c:180",
+            "compiler rejected function return type at ngx_http_ubus_module.c:292",
+            "compiler rejected pointer arithmetic at libubox utils.h:126",
+            "compiler rejected differing integer signedness at libubox blob.h:246",
+            "tool reported an error at nginx source line 111",
+        ])
+        self.assertNotIn("private", repr(output).lower())
+
+    def test_failed_component_hints_are_fixed(self):
+        data = (b"checking for OpenSSL library in /PRIVATE_PATH/ ... not found\n"
+                b"checking for OpenSSL library ... found\n"
+                b"creating objs/Makefile\n"
+                b"make[1]: *** [objs/Makefile:1234: objs/addon/naxsi_src/naxsi_utils.o] Error 1\n")
+        output = mod.summaries(BytesIO(data))
+        self.assertEqual(output, ["failed; no recognized compiler/configure diagnostic in retained window",
+                                  "make reported a failed NAXSI object", "configure reached nginx makefile generation"])
+        data = b"checking for OpenSSL library in /PRIVATE_PATH/ ... not found\n"
+        self.assertIn("last recorded OpenSSL configure check: not found", self.report(data))
+        self.assertNotIn("PRIVATE_PATH", repr(self.report(data)))
+
     def test_bad_jobs(self):
         with self.assertRaises(ValueError), patch.object(mod.subprocess, "run") as run:
             mod.main("4 V=s")

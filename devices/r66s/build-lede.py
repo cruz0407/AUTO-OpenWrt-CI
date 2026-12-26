@@ -15,6 +15,23 @@ SELECT = 'BUILD_LOG=$(and $(filter package/feeds/packages/nginx,$(1)),$(filter c
 REL = Path("package/feeds/packages/nginx/ssl/compile.txt")
 # Emit fixed labels, not arbitrary compiler/source text, paths, environment or commands.
 CLASSES = (
+    ("ssl modules require the openssl library.", "configure could not use OpenSSL"),
+    ("http rewrite module requires the pcre library.", "configure could not use PCRE"),
+    ("http gzip module requires the zlib library.", "configure could not use zlib"),
+    ("invalid value in --with-ld-opt=", "configure rejected linker flags"),
+    ("can not define", "configure type detection failed"),
+    ("nginx-naxsi/naxsi_src/config was found", "configure missing NAXSI module metadata"),
+    ("nginx-ubus-module/config was found", "configure missing ubus module metadata"),
+    ("nginx-headers-more/config was found", "configure missing headers-more module metadata"),
+    ("[-werror=stringop-overflow", "compiler rejected potential string overflow"),
+    ("[-werror=stringop-truncation", "compiler rejected potentially truncated string"),
+    ("[-werror=pointer-sign", "compiler rejected differing pointer signedness"),
+    ("[-werror=unused-variable", "compiler rejected unused variable"),
+    ("[-werror=return-type", "compiler rejected function return type"),
+    ("[-werror=pointer-arith", "compiler rejected pointer arithmetic"),
+    ("[-werror=sign-compare", "compiler rejected differing integer signedness"),
+    ("[-werror=format", "compiler rejected format-string warning"),
+    ("[-werror=maybe-uninitialized", "compiler rejected possible uninitialized value"),
     ("no such file or directory", "file or header missing"),
     ("undefined reference", "unresolved linker symbol"),
     ("cannot find -l", "link library missing"),
@@ -31,15 +48,25 @@ CLASSES = (
     ("no space left on device", "disk full"),
     ("killed", "tool process killed"),
 )
-LOC = re.compile(r"(?:^|/)(ngx_[a-z0-9_]{1,48}\.[ch]):([1-9][0-9]{0,5})(?::[0-9]{1,4})?: (?:fatal )?error:", re.ASCII)
+LOC = re.compile(r"(?:^|/)(ngx_[a-z0-9_]{1,48}\.[ch]|naxsi_(?:utils|runtime|skeleton)\.c|ubus_utility\.c|libubox/(?:blobmsg|blob|utils)\.h):([1-9][0-9]{0,5})(?::[0-9]{1,4})?: (?:fatal )?error:", re.ASCII)
 ERROR = re.compile(r"(?:^|: )(?:fatal )?error:|undefined reference|cannot find -l|no space left on device|killed signal", re.I)
-SOURCES = frozenset(("ngx_config.h", "ngx_core.h", "ngx_string.c", "ngx_palloc.c",
+SOURCES = frozenset(("naxsi_utils.c", "naxsi_runtime.c", "naxsi_skeleton.c",
+                     "ngx_http_ubus_module.c", "ubus_utility.c",
+                     "libubox/blobmsg.h", "libubox/blob.h", "libubox/utils.h", "ngx_config.h", "ngx_core.h", "ngx_string.c", "ngx_palloc.c",
                      "ngx_connection.c", "ngx_event_openssl.c", "ngx_event_openssl.h",
                      "ngx_event_openssl_stapling.c", "ngx_http.c", "ngx_http_request.c",
                      "ngx_http_core_module.c", "ngx_http_ssl_module.c", "ngx_regex.c",
                      "ngx_http_naxsi_module.c", "ngx_http_headers_more_filter_module.c"))
 KNOWN = ('openssl/ssl.h', 'openssl/evp.h', 'pcre.h', 'pcre2.h', 'zlib.h', 'libubus.h', 'libubox/blobmsg.h')
 MAX_BYTES = 4 * 1024 * 1024
+MAKE_FAILURE = re.compile(rb"^make(?:\[[0-9]+\])?: \*\*\* ")
+TARGETS = (
+    (b"objs/addon/naxsi_src/naxsi_", "make reported a failed NAXSI object"),
+    (b"objs/addon/src/ngx_http_ubus_module.o", "make reported a failed ubus module object"),
+    (b"objs/addon/src/ubus_utility.o", "make reported a failed ubus helper object"),
+    (b"objs/addon/src/ngx_http_headers_more", "make reported a failed headers-more object"),
+    (b"objs/nginx]", "make reported a failed nginx link target"),
+)
 
 
 def summaries(stream):
@@ -48,26 +75,61 @@ def summaries(stream):
     stream.seek(start)
     data = stream.read(MAX_BYTES)
     lines = data.split(b'\n')[bool(start):]
-    if not any(re.match(rb"^make(?:\[[0-9]+\])?: \*\*\* ", s[:128]) for s in lines):
+    if not any(MAKE_FAILURE.match(s[:128]) for s in lines):
         return []
     found = []
+    groups = set()
+    hints = []
+    generated = False
+    detected = {}
     for s in lines:
         if len(s) > 2048:
             continue
         line = s.decode("utf-8", "replace")
+        # Facts from a bounded failing log, not extra configure/make execution.
+        if s == b"creating objs/Makefile":
+            generated = True
+        m = re.fullmatch(rb"checking for (OpenSSL|PCRE|zlib) library(?: in .{0,200})? \.\.\. (found|not found)", s)
+        if m:
+            detected[m[1]] = m[2]
+        if MAKE_FAILURE.match(s):
+            for target, label in TARGETS:
+                if target in s and label not in hints:
+                    hints.append(label)
         if not ERROR.search(line):
             continue
         msg = line.lower()
+        # This upstream patch intentionally ignores generic configure argv.
+        # A following real configure/make failure is what matters.
+        if re.match(r"^\./configure: error: ignoring invalid option ", msg):
+            continue
         kind = next((label for key, label in CLASSES if key in msg), "tool reported an error")
         loc = LOC.search(line)
-        fileloc = (f" at {loc[1]}:{loc[2]}" if loc[1] in SOURCES else f" at nginx source line {loc[2]}") if loc else ""
-        header = next((s for s in KNOWN if s + ':' in msg), None)
+        # Name only fixed source identifiers; strip the approved libubox component
+        # separator from display so no filesystem path is emitted.
+        approved = loc and loc[1] in SOURCES
+        name = loc[1].replace("/", " ") if approved else ""
+        fileloc = (f" at {name}:{loc[2]}" if approved else f" at nginx source line {loc[2]}") if loc else ""
+        header = next((s for s in KNOWN if s + ':' in msg), None) if kind == "file or header missing" else None
         item = kind + fileloc + (f" ({header})" if header else "")
-        if item not in found:
+        group = (kind, name, header) if approved and kind != "tool reported an error" else item
+        if group not in groups and len(found) < 8:
+            groups.add(group)
             found.append(item)
-        if len(found) == 8:
-            break
-    return found or ["failed; no recognized compiler/configure diagnostic in retained window"]
+    if not found:
+        found.append("failed; no recognized compiler/configure diagnostic in retained window")
+    # Prefer specific category/source details, then report a fixed failed object if
+    # the compiler did not identify it. Never print the shell command/target text.
+    if generated:
+        hints.append("configure reached nginx makefile generation")
+    else:
+        for component in (b"OpenSSL", b"PCRE", b"zlib"):
+            if detected.get(component) == b"not found":
+                hints.append(f"last recorded {component.decode('ascii')} configure check: not found")
+    for hint in hints:
+        if len(found) < 8 and hint not in found:
+            found.append(hint)
+    return found
 
 
 def main(jobs):
