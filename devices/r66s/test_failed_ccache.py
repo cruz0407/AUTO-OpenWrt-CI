@@ -4,6 +4,7 @@ The action-service cache itself is mocked; these tests execute the real YAML
 guard in bash and map the supported GitHub step outcomes explicitly.
 """
 import os
+import importlib.util
 from pathlib import Path
 import re
 import subprocess
@@ -103,27 +104,42 @@ class FailedCache(unittest.TestCase):
         self.assertEqual(selected(),("",False))
 
     def test_real_cache_directory_guard(self):
-        script=FAILED_CHECK["run"]
-        for kind,expected in [("regular",True),("absent",False),("empty",False),
-                              ("dir_link",False),("file_link",False),("fifo",False),
-                              ("hardlink",False)]:
+        # Fake version reporting is only a test dependency for rejected layouts;
+        # the positive path must use genuine ccache (ci_failed_cache_smoke.py).
+        spec=importlib.util.spec_from_file_location("validate",ROOT/"devices/r66s/validate-ccache.py")
+        validator=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+        self.assertIn("validate-ccache.py",FAILED_CHECK["run"])
+        for kind in ("arbitrary-text","absent","empty","dir_link","file_link","fifo",
+                     "hardlink","fake-shaped-entry","unexpected-subdir","invalid-stats","bad-tag"):
             with self.subTest(kind=kind),tempfile.TemporaryDirectory() as d:
-                root=Path(d); c=root/".ccache"
+                root=Path(d)
+                c=root/".ccache"
+                fake=root/"ccache"
+                fake.write_text("#!/bin/sh\nprintf '%s\n' 'ccache version 4.10.2'\n")
+                fake.chmod(0o755)
                 if kind=="dir_link":
                     target=root/"outside";target.mkdir()
                     (target/"public-fixture").write_text("fixture")
                     c.symlink_to(target,target_is_directory=True)
                 elif kind!="absent":
                     c.mkdir()
-                    if kind!="empty":
+                    if kind=="arbitrary-text":
                         (c/"cached.o").write_text("fixture")
-                    if kind=="file_link":
-                        (c/"link").symlink_to(c/"cached.o")
-                    if kind=="fifo":
-                        os.mkfifo(c/"fifo")
-                    if kind=="hardlink":
-                        os.link(c/"cached.o",c/"alias")
-                result=subprocess.run(["bash","-e","-o","pipefail","-c",script],
-                                     cwd=root,capture_output=True,text=True)
-                self.assertEqual(result.returncode==0,expected)
-                self.assertEqual(result.stdout,"")
+                    if kind in ("file_link","hardlink"):
+                        (c/"0").mkdir()
+                        (c/"0"/"stats").write_text("fixture")
+                        if kind=="file_link":
+                            (c/"link").symlink_to(c/"0"/"stats")
+                        else:
+                            os.link(c/"0"/"stats",c/"alias")
+                    if kind=="fifo": os.mkfifo(c/"fifo")
+                    if kind=="unexpected-subdir": (c/"tmp").mkdir()
+                    if kind=="fake-shaped-entry":
+                        (c/"a"/"b").mkdir(parents=True)
+                        (c/"a"/"b"/("c"+"d"+"0"*29+"R")).write_text("fixture"*16)
+                    if kind in ("invalid-stats","bad-tag"):
+                        (c/"0").mkdir()
+                        (c/"0"/("stats" if kind=="invalid-stats" else "CACHEDIR.TAG")).write_text("not valid")
+                with self.assertRaises((validator.Refusal,OSError)):
+                    validator.check(c,fake,validator.VERSIONS)

@@ -93,7 +93,15 @@ jobs:
       - name: Initialize compiler cache counters
         id: cc_init
         working-directory: openwrt
-        run: bash ../compile_script/compiler-cache.sh init
+        run: |
+          # Keep scratch/inode-cache state outside the persistent cache dir.
+          if cache_tmp=$(mktemp -d "$RUNNER_TEMP/r66s-ccache-XXXXXX"); then
+            export CCACHE_TEMPDIR="$cache_tmp"
+            printf 'CCACHE_TEMPDIR=%s\n' "$CCACHE_TEMPDIR" >> "$GITHUB_ENV"
+          else
+            echo "::warning::External compiler scratch unavailable; failed-cache validation may skip this job."
+          fi
+          bash ../compile_script/compiler-cache.sh init
       - name: Build device firmware
         id: device_build
         env:
@@ -126,13 +134,9 @@ jobs:
         if: failure() && !cancelled() && github.ref == 'refs/heads/master' && steps.cc_key.outcome == 'success' && steps.cc_init.outcome == 'success' && steps.device_build.outcome == 'failure' && steps.cc_restore.outputs.cache-hit != 'true'
         id: cc_failed_check
         continue-on-error: true
+        timeout-minutes: 9
         working-directory: openwrt
-        run: |
-          [[ -d .ccache && ! -L .ccache ]]
-          # Cache only regular files/directories, not links or special files.
-          unsupported=$(find .ccache \( \( ! -type f ! -type d \) -o \( -type f -links +1 \) \) -print -quit)
-          sample=$(find .ccache -type f -print -quit)
-          [[ -z "$unsupported" && -n "$sample" ]]
+        run: python3 ../devices/r66s/validate-ccache.py
       - name: Preserve failed build compiler objects
         if: failure() && !cancelled() && steps.cc_failed_check.outcome == 'success'
         continue-on-error: true
