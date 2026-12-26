@@ -70,7 +70,10 @@ def check_entry(path, name, inspector, env):
                           stderr=subprocess.DEVNULL,timeout=8)
     if result.returncode:
         raise Refusal("native cache entry validation rejected")
+    # Both reviewed releases' Result::file_type_to_string() can emit the
+    # fixed marker <unknown type> while deserialization/checksum still pass.
     if name.endswith("R") and (len(result.stdout)>65536 or
+            b"<unknown type>" in result.stdout.lower() or
             b"\nRaw file #" in result.stdout or b"\nEmbedded file #" not in result.stdout):
         raise Refusal("result contains external or unsupported records")
 

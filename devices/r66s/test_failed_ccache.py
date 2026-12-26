@@ -10,6 +10,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 import yaml
 
 ROOT=Path(__file__).resolve().parents[2]
@@ -38,6 +39,30 @@ def condition(expression, values):
 
 
 class FailedCache(unittest.TestCase):
+    def test_native_inspector_unknown_result_type_refused_even_on_exit_zero(self):
+        spec=importlib.util.spec_from_file_location("validate",ROOT/"devices/r66s/validate-ccache.py")
+        validator=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+        # Official v4.10.2 Result.cpp:115 / v4.12.1 result.cpp:115 define
+        # k_unknown_file_type = "<unknown type>". Their ResultInspector's
+        # on_embedded_file prints that fixed label without necessarily failing.
+        # Mock a checksum-valid native inspection exit, exercising our guard,
+        # and use only an inert header fixture (no real cached data).
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td)/"resultR"
+            p.write_bytes(b"\xcc\xac\x01\x00\x01\x01\x01" + b"\0"*8 +
+                          b"\x064.10.2\x00" + (100).to_bytes(8,"big")+b"\0"*80)
+            for marker in (b"<unknown type>",b"<UNKNOWN TYPE>"):
+                with self.subTest(marker=marker):
+                    out=b"Magic: ccac\nEmbedded file #0: "+marker+b" (1 bytes)\n"
+                    inspected=subprocess.CompletedProcess([],0,stdout=out)
+                    with patch.object(validator.subprocess,"run",return_value=inspected):
+                        with self.assertRaisesRegex(validator.Refusal,"unsupported records"):
+                            validator.check_entry(p,p.name,Path("fake-inspector"),{})
+            known=subprocess.CompletedProcess([],0,stdout=b"Magic: ccac\nEmbedded file #0: .o (1 bytes)\n")
+            with patch.object(validator.subprocess,"run",return_value=known):
+                validator.check_entry(p,p.name,Path("fake-inspector"),{})
+
     def test_conditions_and_canonical_key(self):
         defaults={"failure()":True,"success()":False,"!cancelled()":True,
                   "github.ref":"refs/heads/master","steps.cc_key.outcome":"success",
