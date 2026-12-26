@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run the normal parallel build once; retain just nginx/ssl's original stderr locally."""
+from itertools import islice
 import os
 from pathlib import Path
 import re
@@ -32,6 +33,15 @@ CLASSES = (
     ("[-werror=sign-compare", "compiler rejected differing integer signedness"),
     ("[-werror=format", "compiler rejected format-string warning"),
     ("[-werror=maybe-uninitialized", "compiler rejected possible uninitialized value"),
+    ("permission denied", "tool reported permission denied"),
+    ("operation not permitted", "tool reported operation not permitted"),
+    ("read-only file system", "tool reported read-only filesystem"),
+    ("file format not recognized", "linker did not recognize object format"),
+    ("relocation truncated", "linker rejected relocation"),
+    ("cannot open output file", "linker could not open output"),
+    ("unrecognized command-line option", "compiler rejected command-line option"),
+    ("cannot execute", "tool could not execute subprocess"),
+    ("segmentation fault", "tool reported segmentation fault"),
     ("no such file or directory", "file or header missing"),
     ("undefined reference", "unresolved linker symbol"),
     ("cannot find -l", "link library missing"),
@@ -49,7 +59,17 @@ CLASSES = (
     ("killed", "tool process killed"),
 )
 LOC = re.compile(r"(?:^|/)(ngx_[a-z0-9_]{1,48}\.[ch]|naxsi_(?:utils|runtime|skeleton)\.c|ubus_utility\.c|libubox/(?:blobmsg|blob|utils)\.h):([1-9][0-9]{0,5})(?::[0-9]{1,4})?: (?:fatal )?error:", re.ASCII)
-ERROR = re.compile(r"(?:^|: )(?:fatal )?error:|undefined reference|cannot find -l|no space left on device|killed signal", re.I)
+ERROR = re.compile(r"(?:^|: )(?:fatal )?error:|undefined reference|cannot find -l|no space left on device|killed signal|segmentation fault|permission denied|operation not permitted|read-only file system|cannot open output file|file format not recognized|relocation truncated|cannot execute", re.I)
+# Strip only terminal SGR sequences, not arbitrary escape-controlled text.
+SGR = re.compile(rb"\x1b\[[0-9;:]{0,32}m")
+ORIGINS = (
+    (r"(?:^|/)ccache: (?:fatal )?error:", "ccache reported an error"),
+    (r"(?:^|/)collect2: (?:fatal )?error:", "compiler link driver reported an error"),
+    (r"(?:^|/)(?:[a-z0-9_+-]+-)?ld(?:\.bfd|\.lld)?:", "linker reported an error"),
+    (r"(?:^|/)(?:[a-z0-9_+-]+-)?(?:gcc|g\+\+|cc1|cc1plus)(?:\.bin)?:", "compiler driver reported an error"),
+    (r"(?:^|/)configure:", "configure reported an error"),
+    (r"^(?:cp|install|mv|chmod|strip|sstrip|patchelf):", "package file utility reported an error"),
+)
 SOURCES = frozenset(("naxsi_utils.c", "naxsi_runtime.c", "naxsi_skeleton.c",
                      "ngx_http_ubus_module.c", "ubus_utility.c",
                      "libubox/blobmsg.h", "libubox/blob.h", "libubox/utils.h", "ngx_config.h", "ngx_core.h", "ngx_string.c", "ngx_palloc.c",
@@ -66,6 +86,10 @@ TARGETS = (
     (b"objs/addon/src/ubus_utility.o", "make reported a failed ubus helper object"),
     (b"objs/addon/src/ngx_http_headers_more", "make reported a failed headers-more object"),
     (b"objs/nginx]", "make reported a failed nginx link target"),
+    (b"/.configured_", "make reported a failed OpenWrt configure stamp"),
+    (b"/.built]", "make reported a failed OpenWrt build/install stamp"),
+    (b"/.pkgdir/", "make reported a failed package staging target"),
+    (b"/.prepared_", "make reported a failed OpenWrt prepare stamp"),
 )
 
 
@@ -74,7 +98,7 @@ def summaries(stream):
     start = max(0, stream.seek(0, 2) - MAX_BYTES)
     stream.seek(start)
     data = stream.read(MAX_BYTES)
-    lines = data.split(b'\n')[bool(start):]
+    lines = [SGR.sub(b"", line) for line in data.split(b'\n')[bool(start):]]
     if not any(MAKE_FAILURE.match(s[:128]) for s in lines):
         return []
     found = []
@@ -83,8 +107,10 @@ def summaries(stream):
     generated = False
     detected = {}
     for s in lines:
-        if len(s) > 2048:
-            continue
+        if len(s) > 3072:
+            # Keep recognizable origin and final diagnostic option from long
+            # compiler lines. No arbitrary part of the line is ever emitted.
+            s = s[:1536] + b" " + s[-1536:]
         line = s.decode("utf-8", "replace")
         # Facts from a bounded failing log, not extra configure/make execution.
         if s == b"creating objs/Makefile":
@@ -103,7 +129,9 @@ def summaries(stream):
         # A following real configure/make failure is what matters.
         if re.match(r"^\./configure: error: ignoring invalid option ", msg):
             continue
-        kind = next((label for key, label in CLASSES if key in msg), "tool reported an error")
+        kind = next((label for key, label in CLASSES if key in msg), None)
+        if kind is None:
+            kind = next((label for pattern, label in ORIGINS if re.search(pattern, msg)), "tool reported an error")
         loc = LOC.search(line)
         # Name only fixed source identifiers; strip the approved libubox component
         # separator from display so no filesystem path is emitted.
@@ -120,6 +148,8 @@ def summaries(stream):
         found.append("failed; no recognized compiler/configure diagnostic in retained window")
     # Prefer specific category/source details, then report a fixed failed object if
     # the compiler did not identify it. Never print the shell command/target text.
+    if start:
+        hints.append("package diagnostic log exceeded retained window")
     if generated:
         hints.append("configure reached nginx makefile generation")
     else:
@@ -130,6 +160,47 @@ def summaries(stream):
         if len(found) < 8 and hint not in found:
             found.append(hint)
     return found
+
+
+
+def phase_hint(root):
+    """Report only presence of OpenWrt's exact local package state markers.
+
+    No log, generated Makefile, environment, or ELF bytes are read. Require
+    exactly one real nginx-ssl build directory and ignore symlinked paths.
+    """
+    parent = root / "build_dir" / "target-aarch64_generic_musl" / "nginx-ssl"
+    for path in (parent.parent.parent, parent.parent, parent):
+        if path.is_symlink() or not path.is_dir():
+            return "native package phase markers unavailable"
+    dirs = []
+    entries = list(islice(parent.iterdir(), 17))
+    if len(entries) > 16:
+        return "native package phase markers unavailable"
+    for path in entries:
+        if re.fullmatch(r"nginx-[0-9][a-zA-Z0-9.+_~-]{0,63}", path.name) and not path.is_symlink() and path.is_dir():
+            dirs.append(path)
+    if len(dirs) != 1:
+        return "native package phase markers unavailable"
+    package = dirs[0]
+
+    def marker(path):
+        return not path.is_symlink() and path.is_file()
+
+    # In LEDE include/package.mk the configure stamp is touched only
+    # after Build/Configure + hooks. The .built stamp follows both
+    # Build/Compile and Build/Install + hooks.
+    if marker(package / ".built"):
+        return "native build/install completion stamp present"
+    if marker(package / ".built_check"):
+        objs = package / "objs"
+        if not objs.is_symlink() and objs.is_dir() and marker(objs / "nginx"):
+            return "native build/install started; nginx binary file present; completion stamp absent"
+        return "native build/install started; completion stamp absent"
+    configured = any(marker(p) for p in islice(package.glob(".configured_*"), 16))
+    if configured:
+        return "native configure completion stamp present; build/install start stamp absent"
+    return "native configure completion stamp absent"
 
 
 def main(jobs):
@@ -148,8 +219,11 @@ def main(jobs):
             # Diagnostic errors must not replace the original build exit status.
             try:
                 with (Path(tmp) / REL).open("rb") as stream:
-                    for msg in summaries(stream):
+                    messages = summaries(stream)
+                    for msg in messages:
                         print("R66S LEDE nginx/ssl: " + msg, flush=True)
+                    if messages:
+                        print("R66S LEDE nginx/ssl: " + phase_hint(Path.cwd()), flush=True)
             except FileNotFoundError:
                 pass  # A different package can fail before nginx is reached.
             except OSError:

@@ -69,7 +69,9 @@ class Diagnostic(unittest.TestCase):
                 loc.mkdir(parents=True)
                 (loc / "Makefile").write_text("compile:\n\t@echo PRIVATE-STDOUT-$(BUILD_VARIANT)\n"
                     "\t@echo PRIVATE-STDERR-$(BUILD_VARIANT) >&2\n"
-                    '\t@if test "$(BUILD_VARIANT)" = ssl; then echo "ngx_event_openssl.c:27:9: fatal error: openssl/ssl.h: No such file or directory" >&2; exit 1; fi\n')
+                    '\t@if test "$(BUILD_VARIANT)" = ssl; then $(MAKE) -f Child; fi\n')
+                (loc / "Child").write_text('all:\n\t@echo "PRIVATE-NESTED-STDERR" >&2\n'
+                    '\t@echo "ngx_event_openssl.c:27:9: fatal error: openssl/ssl.h: No such file or directory" >&2; exit 1\n')
             logs = root / "logs"
             r = subprocess.run(["make", "-j4", "NATIVE=" + str(src), "BUILD_LOG_DIR=" + str(logs), mod.SELECT],
                                cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
@@ -80,6 +82,7 @@ class Diagnostic(unittest.TestCase):
                 contents = log.read()
                 self.assertIn(b"PRIVATE-STDOUT-ssl", contents)
                 self.assertIn(b"PRIVATE-STDERR-ssl", contents)
+                self.assertIn(b"PRIVATE-NESTED-STDERR", contents)
                 self.assertIn("file or header missing at ngx_event_openssl.c:27 (openssl/ssl.h)", mod.summaries(log))
 
     def test_configure_known_and_benign(self):
@@ -132,6 +135,52 @@ class Diagnostic(unittest.TestCase):
         data = b"checking for OpenSSL library in /PRIVATE_PATH/ ... not found\n"
         self.assertIn("last recorded OpenSSL configure check: not found", self.report(data))
         self.assertNotIn("PRIVATE_PATH", repr(self.report(data)))
+
+    def test_tool_origins_and_long_colored_line(self):
+        for line, expected in (
+            (b"/PRIVATE/bin/ccache: error: PRIVATE", "ccache reported an error"),
+            (b"/PRIVATE/bin/aarch64-openwrt-linux-musl-gcc.bin: error: PRIVATE", "compiler driver reported an error"),
+            (b"collect2: error: PRIVATE", "compiler link driver reported an error"),
+            (b"/PRIVATE/aarch64-openwrt-linux-musl-ld: error: PRIVATE", "linker reported an error"),
+            (b"install: cannot open /PRIVATE: Permission denied", "tool reported permission denied"),
+            (b"ccache: error: PRIVATE" + b"X" * 4000, "ccache reported an error"),
+            (b"\x1b[1m/PRIVATE/nginx-naxsi/naxsi_src/naxsi_utils.c:381:7:\x1b[31m error:\x1b[0m PRIVATE" + b"X" * 4000 + b" [-Werror=stringop-overflow=]",
+             "compiler rejected potential string overflow at naxsi_utils.c:381"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(self.report(line), [expected])
+                self.assertNotIn("PRIVATE", repr(self.report(line)))
+
+    def test_failure_phase_labels(self):
+        for suffix, expected in (
+            (b"/.configured_ABC_PRIVATE", "make reported a failed OpenWrt configure stamp"),
+            (b"/.built", "make reported a failed OpenWrt build/install stamp"),
+            (b"/.prepared_ABC_PRIVATE", "make reported a failed OpenWrt prepare stamp"),
+            (b"/.pkgdir/PRIVATE/.installed", "make reported a failed package staging target"),
+        ):
+            data = b"tool: error: PRIVATE\ncreating objs/Makefile\nmake[3]: *** [Makefile:1: /PRIVATE" + suffix + b"] Error 1\n"
+            got = mod.summaries(BytesIO(data))
+            self.assertEqual(got, ["tool reported an error", expected, "configure reached nginx makefile generation"])
+            self.assertNotIn("PRIVATE", repr(got))
+
+    def test_native_phase_markers_without_reading_contents(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.assertEqual(mod.phase_hint(root), "native package phase markers unavailable")
+            package = root / "build_dir/target-aarch64_generic_musl/nginx-ssl/nginx-1.21.3"
+            package.mkdir(parents=True)
+            self.assertEqual(mod.phase_hint(root), "native configure completion stamp absent")
+            (package / ".configured_PRIVATE").touch()
+            self.assertEqual(mod.phase_hint(root), "native configure completion stamp present; build/install start stamp absent")
+            (package / ".built_check").touch()
+            self.assertEqual(mod.phase_hint(root), "native build/install started; completion stamp absent")
+            (package / "objs").mkdir()
+            (package / "objs/nginx").write_bytes(b"PRIVATE CONTENT MUST NOT BE READ")
+            self.assertEqual(mod.phase_hint(root), "native build/install started; nginx binary file present; completion stamp absent")
+            (package / ".built").touch()
+            self.assertEqual(mod.phase_hint(root), "native build/install completion stamp present")
+            (package.parent / "nginx-2.0.0").mkdir()
+            self.assertEqual(mod.phase_hint(root), "native package phase markers unavailable")
 
     def test_bad_jobs(self):
         with self.assertRaises(ValueError), patch.object(mod.subprocess, "run") as run:
