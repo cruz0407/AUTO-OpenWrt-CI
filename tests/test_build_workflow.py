@@ -26,13 +26,32 @@ class Contract(unittest.TestCase):
                   "Identify compatible build and compiler caches","Stabilize verified source timestamps for OpenWrt prepared stamps",
                   "Restore verified build cache in isolation","Restore compiler objects","Initialize compiler cache counters",
                   "Compile tools & toolchain (base)","Preserve successful base before firmware build",
-                  "Compile firmware","Report compiler hits, misses and size","Organize firmware","Generate release tag",
-                  "Upload firmware to release","Save validated build outputs for the next build","Save compiler objects after success"]
+                  "Compile firmware","Report compiler hits, misses and size","Organize firmware","Save compiler objects after success",
+                  "Generate release tag","Upload firmware to release",
+                  "Prepare recovery assets after failed publication","Preserve verified firmware for publication recovery",
+                  "Save validated build outputs for the next build"]
         self.assertEqual([n for n in names if n in required],required)
         byname={s["name"]:s for s in steps}
-        rel=byname["Upload firmware to release"]["with"]
-        self.assertEqual(rel["target_commitish"],"${{ github.sha }}")
-        self.assertTrue(rel["tag_name"].endswith("-${{ matrix.value.PLATFORM }}"))
+        rel=byname["Upload firmware to release"]
+        self.assertNotIn("continue-on-error",rel)
+        self.assertEqual(rel["env"]["GH_TOKEN"],"${{ github.token }}")
+        self.assertTrue(rel["env"]["RELEASE_TAG"].endswith("-${{ matrix.value.PLATFORM }}"))
+        self.assertIn("publish-release.py",rel["run"])
+        recovery=byname["Prepare recovery assets after failed publication"]
+        self.assertIn("failure() && !cancelled()",recovery["if"])
+        self.assertIn("steps.organize.outcome == 'success'",recovery["if"])
+        self.assertIn("steps.publish.outcome == 'failure'",recovery["if"])
+        self.assertIn("--prepare-recovery",recovery["run"])
+        artifact=byname["Preserve verified firmware for publication recovery"]
+        self.assertEqual(artifact["if"],"failure() && !cancelled() && steps.recovery.outcome == 'success'")
+        self.assertEqual(artifact["with"]["path"],"${{ steps.recovery.outputs.path }}/*")
+        self.assertEqual(artifact["with"]["retention-days"],"3")
+        self.assertEqual(artifact["with"]["compression-level"],"0")
+        self.assertEqual(artifact["continue-on-error"],"true")
+        save=byname["Save compiler objects after success"]
+        self.assertIn("success()",save["if"])
+        self.assertEqual(save["with"]["path"],"openwrt/.ccache")
+        self.assertNotIn("publish",save["if"])
         self.assertIn("GITHUB_RUN_ID",byname["Generate release tag"]["run"])
         self.assertIn("GITHUB_RUN_ATTEMPT",byname["Generate release tag"]["run"])
         self.assertIn("release-check.py",byname["Organize firmware"]["run"])

@@ -236,6 +236,7 @@ jobs:
         run: bash ../compile_script/compiler-cache.sh stats
 
       - name: Organize firmware
+        id: organize
         run: |
           echo "=== 固件目录结构 ==="
           find openwrt/bin/targets -type f -name "*.img.gz" -o -name "*.manifest" -o -name "*.buildinfo" 2>/dev/null | sort
@@ -257,19 +258,45 @@ jobs:
           ls -lah
           echo "FIRMWARE=$PWD" >> $GITHUB_ENV
 
+      - name: Save compiler objects after success
+        if: success() && steps.normalized.outcome == 'success' && steps.cc_restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: openwrt/.ccache
+          key: cc-v2-${{ steps.keys.outputs.ccache_key }}-${{ steps.keys.outputs.build_key }}
+
       - name: Generate release tag
         id: tag
         run: |
           echo "release_tag=$(date -u +'%Y.%m.%d-%H%M')-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
 
       - name: Upload firmware to release
-        uses: softprops/action-gh-release@v2
+        id: publish
+        timeout-minutes: 25
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.tag.outputs.release_tag }}-${{ matrix.value.PLATFORM }}
+          RELEASE_NAME: ${{ matrix.value.RELEASE_PREFIX }} ${{ matrix.value.CONFIG_NAME }} ${{ steps.tag.outputs.release_tag }}
+        run: |
+          python3 compile_script/publish-release.py "$FIRMWARE" '${{ matrix.value.PLATFORM }}' "$RELEASE_TAG" "$RELEASE_NAME"
+
+      - name: Prepare recovery assets after failed publication
+        if: failure() && !cancelled() && steps.organize.outcome == 'success' && steps.publish.outcome == 'failure'
+        id: recovery
+        continue-on-error: true
+        run: python3 compile_script/publish-release.py --prepare-recovery "$FIRMWARE" '${{ matrix.value.PLATFORM }}'
+
+      - name: Preserve verified firmware for publication recovery
+        if: failure() && !cancelled() && steps.recovery.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
         with:
-          target_commitish: ${{ github.sha }}
-          fail_on_unmatched_files: true
-          tag_name: ${{ steps.tag.outputs.release_tag }}-${{ matrix.value.PLATFORM }}
-          files: ${{ env.FIRMWARE }}/*
-          name: ${{ matrix.value.RELEASE_PREFIX }} ${{ matrix.value.CONFIG_NAME }} ${{ steps.tag.outputs.release_tag }}
+          name: x86-${{ matrix.value.PLATFORM }}-release-recovery-${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ steps.recovery.outputs.path }}/*
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
 
       # Only publish a full cache from a verified, released image. A restored
       # full snapshot for the exact inputs is already good; do not duplicate it.
@@ -279,11 +306,3 @@ jobs:
         run: |
           python3 compile_script/ci-cache.py save --root openwrt --repo "$OCI_CACHE_REPO" \
             --key '${{ steps.keys.outputs.build_key }}' --kind full --run "$GITHUB_RUN_NUMBER" --attempt "$GITHUB_RUN_ATTEMPT"
-
-      - name: Save compiler objects after success
-        if: success() && steps.normalized.outcome == 'success' && steps.cc_restore.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: openwrt/.ccache
-          key: cc-v2-${{ steps.keys.outputs.ccache_key }}-${{ steps.keys.outputs.build_key }}
