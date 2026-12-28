@@ -23,9 +23,9 @@ def run(*args, env=None):
                    stderr=subprocess.DEVNULL,check=True)
 
 
-def fail(root,native):
+def fail(root,native,old=None):
     try:
-        v.check(root,native,v.VERSIONS)
+        v.check(root,native,v.VERSIONS,old_inspector=old or v.OLD_INSPECTOR)
     except (v.Refusal,OSError,subprocess.SubprocessError):
         return
     raise AssertionError("unexpected valid failure cache")
@@ -83,11 +83,55 @@ def main():
             # Real entry under wrong suffix is refused, even with valid checksum.
             wrong=r.with_name(r.name[:-1]+"M");r.rename(wrong)
             fail(cache,native);wrong.rename(r)
-            # A real Ubuntu 4.5.1 compile produces obsolete format-0 results.
-            # Do not allow old external/unchecked formats into the failure cache.
+            # A real Ubuntu 4.5.1 compile creates legacy format-0 entries.
+            # The independent, non-null checksum and payload checks must
+            # accept only well-formed entries from the exact old producer.
             old=work/"old.c";old.write_text("int old(void){return 99;}\n")
             run(host,"gcc","-c",old,"-o",work/"old.o",env=env)
-            fail(cache,native)
-            print(f"PASS {label}: warm direct hit; wrong type, checksum corruption, old format-0 rejected.")
-    print("PASS: real Ubuntu 4.5.1 numeric metadata accepted, obsolete result entries fail closed; real 4.10.2/4.12.1 accepted.")
+            total,results=v.check(cache,native,v.VERSIONS,old_inspector=host)
+            assert results==count+1
+            legacy=next(p for p in cache.rglob("*R") if p.is_file() and p.read_bytes()[:3]==b"\xcc\xac\x00")
+            original=legacy.read_bytes()
+            header_len=15+len(v.OLD_VERSION)+1+8
+            header=bytearray(original[:header_len])
+            tail=original[header_len:]
+            size=int.from_bytes(header[-8:],"big")
+            if header[4]==1:
+                plain=v.zstd_exact(tail,size-header_len)
+                legacy.write_bytes(original+b"garbage")
+                fail(cache,native,host)
+            else:
+                plain=tail
+            content=plain[:-16]
+            # Convert to uncompressed representation with recalculated
+            # checksum; isolate malformed payload validation from checksum.
+            header[4]=0; header[5]=0
+            def fixture(payload,zero=False):
+                prefix=bytearray(header)
+                prefix[-8:]=(header_len+len(payload)+16).to_bytes(8,"big")
+                body=bytes(prefix)+payload
+                digest=subprocess.check_output([str(host),"--checksum-file","-"],input=body,env=env,
+                                               stderr=subprocess.DEVNULL).strip()
+                return body+(bytes(16) if zero else bytes.fromhex(digest.decode("ascii")))
+            legacy.write_bytes(fixture(content))
+            assert v.check(cache,native,v.VERSIONS,old_inspector=host)[1]==count+1
+            for bad in (fixture(content,zero=True),fixture(content+b"garbage"),
+                        fixture(content[:2]+b"\x01"+content[3:]),
+                        fixture(content[:3]+b"\xff"+content[4:]),
+                        fixture(content)[:-1]+bytes([fixture(content)[-1]^1]),
+                        original[:4]+b"\xff"+original[5:],
+                        original[:15]+b"9.9.9"+original[20:],
+                        original[:header_len-8]+(v.LIMIT+1).to_bytes(8,"big")+original[header_len:]):
+                legacy.write_bytes(bad)
+                fail(cache,native,host)
+            legacy.write_bytes(original)
+            # File aliases remain rejected by the original inventory guard.
+            alias=legacy.with_name(legacy.name[:-1]+"M")
+            existing=alias.read_bytes() if alias.exists() else None
+            if alias.exists(): alias.unlink()
+            os.link(legacy,alias);fail(cache,native,host);alias.unlink()
+            if existing is not None: alias.write_bytes(existing)
+            print(f"PASS {label}: warm direct hit; genuine 4.5.1 format-0 accepted; corruption, raw, unknown type/version, zero checksum, overlimit, trailing and aliases rejected.")
+    print("PASS: strict real mixed 4.5.1 + 4.10.2/4.12.1 compiler cache validation.")
+
 if __name__=="__main__": main()

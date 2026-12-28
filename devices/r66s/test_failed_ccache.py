@@ -128,6 +128,29 @@ class FailedCache(unittest.TestCase):
             existing.pop(k)
         self.assertEqual(selected(),("",False))
 
+    def test_legacy_payload_bounds_and_record_types(self):
+        spec=importlib.util.spec_from_file_location("validate",ROOT/"devices/r66s/validate-ccache.py")
+        validator=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+        # Old result: format 0, one embedded object, length, bytes.
+        valid=b"\x00\x01\x00\x00"+(3).to_bytes(8,"big")+b"obj"
+        validator.check_old_payload(valid,True)
+        for bad in (valid+b"x", valid[:-1], b"\x01"+valid[1:],
+                    valid[:2]+b"\x01"+valid[3:], valid[:3]+b"\xff"+valid[4:]):
+            with self.subTest(kind=len(bad)):
+                with self.assertRaises(validator.Refusal):
+                    validator.check_old_payload(bad,True)
+        # Old manifest: a single path/include/result and valid indices.
+        path=b"p"
+        manifest=(b"\x00"+(1).to_bytes(4,"big")+(1).to_bytes(2,"big")+path+
+                  (1).to_bytes(4,"big")+bytes(4+20+8+8+8)+
+                  (1).to_bytes(4,"big")+(1).to_bytes(4,"big")+bytes(4+20))
+        validator.check_old_payload(manifest,False)
+        for bad in (manifest+b"x", manifest[:-1], b"\x00"+(validator.MAX_FILES+1).to_bytes(4,"big"),
+                    manifest[:-24]+(1).to_bytes(4,"big")+manifest[-20:]):
+            with self.assertRaises(validator.Refusal):
+                validator.check_old_payload(bad,False)
+
     def test_real_cache_directory_guard(self):
         # Fake version reporting is only a test dependency for rejected layouts;
         # the positive path must use genuine ccache (ci_failed_cache_smoke.py).
