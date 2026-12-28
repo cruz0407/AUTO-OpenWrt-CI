@@ -21,5 +21,8 @@ fi
 bash "$(dirname "$0")/vlmcsd/setup.sh" || exit 1
 bash "$(dirname "$0")/icu/setup.sh" || exit 1
 
+python3 "$(dirname "$0")/../ifit/setup.py" || exit 1
+python3 "$(dirname "$0")/../ifit/default-argon.py" || exit 1
+
 echo "DIY Part3: 无需额外操作（占位）"
 echo "DIY Part3 完成！"
