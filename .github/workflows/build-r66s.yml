@@ -46,6 +46,7 @@ jobs:
         run: |
           git clone --depth 1 -b "$BRANCH" "https://github.com/$SOURCE" openwrt
           cd openwrt
+          python3 ../devices/r66s/set-lan-default.py
           bash "../diy_part/${DISTRO}_diy/diy-part1.sh"
           ./scripts/feeds update -a
           ./scripts/feeds install -a
