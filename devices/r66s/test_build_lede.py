@@ -182,6 +182,102 @@ class Diagnostic(unittest.TestCase):
             (package.parent / "nginx-2.0.0").mkdir()
             self.assertEqual(mod.phase_hint(root), "native package phase markers unavailable")
 
+    def test_packaging_diagnostics_hide_unknown_names(self):
+        data = (b"configure reached PRIVATE\n"
+                b"Package nginx-ssl is missing dependencies for the following libraries:\n"
+                b"libpcre.so.1\nlibPRIVATE.so.9\n"
+                b"make[2]: *** [Makefile:12: /PRIVATE/pkg] Error 1\n")
+        actual = mod.summaries(BytesIO(data))
+        self.assertEqual(actual, ["package dependency check failed for nginx-ssl: libpcre.so.1; 1 unclassified entries"])
+        self.assertNotIn("PRIVATE", repr(actual))
+        for line, label in (
+            (b"install: cannot stat /PRIVATE/foo: No such file or directory", "package file operation could not locate source"),
+            (b"rstrip.sh: strip command not defined (STRIP variable not set)", "package strip command missing"),
+            (b"/PRIVATE/bin/aarch64-openwrt-linux-musl-strip: error: PRIVATE", "package ELF scan/strip utility reported an error"),
+            (b"*** Error: Directory /PRIVATE has no CONTROL subdirectory.", "ipkg-build CONTROL directory missing"),
+        ):
+            self.assertEqual(self.report(line), [label])
+            self.assertNotIn("PRIVATE", repr(self.report(line)))
+
+    def test_packaging_metadata_bounded_and_symlinks_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            info = root / "staging_dir/target-aarch64_generic_musl/pkginfo"
+            info.mkdir(parents=True)
+            (info / "nginx-ssl.missing").write_bytes(b"libpcre.so.1\nlibPRIVATE.so.0\n")
+            (info / "nginx-ssl.provides").write_bytes(b"libc.so\n")
+            (info / "nginx.missing").symlink_to(info / "nginx-ssl.missing")
+            package = root / "build_dir/target-aarch64_generic_musl/nginx-ssl/nginx-1.21.3"
+            elf = package / "ipkg-install/usr/sbin/nginx"
+            elf.parent.mkdir(parents=True)
+            (package / ".pkgdir").mkdir()
+            (package / ".pkgdir/nginx-ssl.installed").touch()
+            header = bytearray(64)
+            header[:6] = b"\x7fELF\x02\x01"
+            header[18:20] = b"\xb7\x00"
+            elf.write_bytes(header)
+
+            def fake_readelf(args, **kwargs):
+                self.assertEqual(args[:3], ["/usr/bin/readelf", "-d", "--"])
+                self.assertEqual(kwargs["timeout"], 5)
+                kwargs["stdout"].write(b"(NEEDED) Shared library: [libpcre.so.1]\n"
+                                       b"(NEEDED) Shared library: [libc.so]\n"
+                                       b"(NEEDED) Shared library: [libPRIVATE.so.1]\n")
+                return SimpleNamespace(returncode=0)
+
+            with patch.object(mod.subprocess, "run", fake_readelf):
+                out = mod.packaging_evidence(root)
+            self.assertIn("native nginx-ssl missing dependency record: libpcre.so.1; 1 unclassified entries", out)
+            self.assertIn("native nginx-ssl package staging install marker present", out)
+            self.assertIn("native nginx ELF NEEDED not listed in provider record: libpcre.so.1; 1 unclassified entries", out)
+            self.assertNotIn("PRIVATE", repr(out))
+            self.assertFalse(any(x.startswith("native nginx missing") for x in out))
+            (info / "nginx-ssl.missing").write_bytes(b"x" * (mod.MAX_META + 1))
+            self.assertIsNone(mod.bounded_lines(info / "nginx-ssl.missing"))
+            self.assertIsNone(mod.elf_needed(info / "nginx-ssl.provides"))
+
+    @unittest.skipUnless(os.getenv("NGINX_ARM_ELF"), "set NGINX_ARM_ELF to verify a real AArch64 binary")
+    def test_real_aarch64_elf_needed(self):
+        nt = mod.elf_needed(Path(os.environ["NGINX_ARM_ELF"]))
+        self.assertIsNotNone(nt)
+        self.assertIn(b"libc.so", nt)
+        self.assertIn(b"libssl.so.3", nt)
+
+    @unittest.skipUnless(os.getenv("LEDE_PACKAGE_SOURCE") and os.getenv("NGINX_CHECK_ELF"),
+                         "set exact upstream CheckDependencies and a working nginx ELF")
+    def test_native_packaging_dependency_check(self):
+        src = Path(os.environ["LEDE_PACKAGE_SOURCE"])
+        upstream = (src / "package-ipkg.mk").read_text()
+        a = upstream.index("  define CheckDependencies")
+        b = upstream.index("  endef", a) + len("  endef")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg").mkdir()
+            (root / "pkginfo").mkdir()
+            (root / "tempdir").mkdir()
+            (root / "pkg/nginx").write_bytes(Path(os.environ["NGINX_CHECK_ELF"]).read_bytes())
+            script = root / "gen-dependencies.sh"
+            script.write_bytes((src / "gen-dependencies.sh").read_bytes())
+            script.chmod(0o700)
+            rules = ("SHELL:=/bin/bash\nPKG_INFO_DIR:=$(CURDIR)/pkginfo\n"
+                     "IDIR_nginx-ssl:=$(CURDIR)/pkg\nSCRIPT_DIR:=$(CURDIR)\n"
+                     "XARGS:=xargs -r\nTARGET_CROSS:=\n" + upstream[a:b] +
+                     "\ndefine test\nall:\n\t$(CheckDependencies)\nendef\n$(eval $(call test,nginx-ssl))\n")
+            (root / "Makefile").write_text(rules)
+            env = dict(os.environ, TMP_DIR=str(root / "tempdir"))
+            deps = subprocess.run([str(script), "pkg"], cwd=root, env=env, capture_output=True, check=True).stdout.splitlines()
+            self.assertIn(b"libc.so", deps)
+            provides = root / "pkginfo/nginx-ssl.provides"
+            provides.write_bytes(b"\n".join(deps) + b"\n")
+            ok = subprocess.run(["make"], cwd=root, env=env, capture_output=True)
+            self.assertEqual(ok.returncode, 0)
+            self.assertFalse((root / "pkginfo/nginx-ssl.missing").exists())
+            provides.write_bytes(b"\n".join(x for x in deps if x != b"libc.so") + b"\n")
+            failed = subprocess.run(["make"], cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(failed.returncode, 2)
+            self.assertEqual((root / "pkginfo/nginx-ssl.missing").read_bytes(), b"libc.so\n")
+            self.assertIn("package dependency check failed for nginx-ssl: libc.so", mod.summaries(BytesIO(failed.stdout)))
+
     def test_bad_jobs(self):
         with self.assertRaises(ValueError), patch.object(mod.subprocess, "run") as run:
             mod.main("4 V=s")
