@@ -278,6 +278,122 @@ class Diagnostic(unittest.TestCase):
             self.assertEqual((root / "pkginfo/nginx-ssl.missing").read_bytes(), b"libc.so\n")
             self.assertIn("package dependency check failed for nginx-ssl: libc.so", mod.summaries(BytesIO(failed.stdout)))
 
+    def test_install_capture_guard_and_original_make_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertFalse(mod.install_capture_supported(root, root))
+            for name in mod.INSTALL_RULES:
+                f = root / name
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(b"unexpected source")
+            self.assertFalse(mod.install_capture_supported(root, root))
+            self.assertIn("package/flags-install=-j1 V=s", mod.INSTALL_SELECT)
+            self.assertNotEqual(mod.INSTALL_SELECT, "-j1")
+
+    def test_install_summaries_allowlisted_packages_and_versions(self):
+        approved = {"nginx-ssl", "nginx-ssl-util", "filebrowser", "luci-app-filebrowser"}
+        text = (b"PRIVATE SHELL COMMAND\nERROR: unable to select packages:\n"
+                b"  nginx-ssl-util-1.4-r1:\n"
+                b"    breaks: nginx-ssl-1.21.3-r1[nginx-ssl-util>=1.5-r1]\n"
+                b"    satisfies: world[PRIVATE_TOKEN]\n"
+                b"  unknown-secret (no such package):\n"
+                b"    required by: nginx-ssl[unknown-secret>=12345]\n"
+                b"make[2]: *** [PRIVATE_PATH] Error 2\n")
+        result = mod.install_summaries(BytesIO(text), approved)
+        self.assertIn("APK solver could not select packages", result)
+        self.assertIn("APK breaks: nginx-ssl-util; nginx-ssl, nginx-ssl-util>=1.5-r1", result)
+        self.assertIn("APK missing package: unclassified package identifier(s)", result)
+        self.assertNotIn("PRIVATE", repr(result))
+        self.assertNotIn("unknown-secret", repr(result))
+        self.assertNotIn("12345", repr(result))
+
+        conflict = b"ERROR: filebrowser-1.6-r1: trying to overwrite /PRIVATE/x owned by luci-app-filebrowser-2-r0.\n"
+        self.assertEqual(mod.install_summaries(BytesIO(conflict), approved),
+                         ["APK file ownership conflict: filebrowser / luci-app-filebrowser"])
+        failure = b"postinst script ./lib/apk/db/filebrowser-1.6-r1.post-install has failed with exit code 4\n"
+        self.assertEqual(mod.install_summaries(BytesIO(failure), approved),
+                         ["rootfs package post-install script failed: filebrowser; exit code 4"])
+        self.assertEqual(mod.install_summaries(BytesIO(b"ERROR: UNTRUSTED signature /PRIVATE\n"), approved),
+                         ["APK repository/package signature check failed"])
+        self.assertEqual(mod.install_summaries(BytesIO(b"tar: cannot open /PRIVATE: permission denied\n"), approved),
+                         ["rootfs file/archive operation failed"])
+        self.assertEqual(mod.install_summaries(BytesIO(b"warning: PRIVATE\n"), approved), [])
+
+    def test_install_package_name_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tmp").mkdir()
+            (root / "tmp/.packageinfo").write_bytes(b"Package: libubus\nPackage: nginx-ssl\nPackage: illegal/private\n")
+            (root / ".config").write_bytes(b"CONFIG_PACKAGE_nginx-ssl=y\nCONFIG_SECRET=PRIVATE_VALUE\n")
+            (root / "tmp/apk_install_list").write_bytes(b"nginx-ssl libubus20260628 unrelated-secret\n")
+            self.assertEqual(mod.install_package_names(root), {"nginx-ssl", "libubus", "libubus20260628"})
+
+    @unittest.skipUnless(os.getenv("LEDE_INSTALL_SOURCE"), "set pinned LEDE native stampfile rules")
+    def test_native_install_stamp_scoped_log(self):
+        src = Path(os.environ["LEDE_INSTALL_SOURCE"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "logs").mkdir()
+            (root / "tmp").mkdir()
+            (root / "tmp/.build").touch()
+            (root / "package").mkdir()
+            (root / "staging").mkdir()
+            (root / "Makefile").write_text("SHELL=/bin/bash\ninclude $(NATIVE)/include/verbose.mk\n"
+                "world:\n\t+$(SUBMAKE) -f Driver -r both\n")
+            (root / "Driver").write_text("SHELL=/bin/bash\ninclude $(NATIVE)/include/verbose.mk\n"
+                "include $(NATIVE)/include/debug.mk\ninclude $(NATIVE)/include/subdir.mk\n"
+                "SCRIPT_DIR:=$(NATIVE)/scripts\nTMP_DIR:=$(CURDIR)/tmp\nSTAGING_DIR:=$(CURDIR)/staging\n"
+                "MAKE:=$(MAKE) -f Driver\npackage/flags-install:= -j1\n"
+                "$(eval $(call stampfile,package,package,install,,))\n"
+                "both: other $(package/stamp-install)\nother:\n\t@echo OTHER-PRIVATE\n"
+                "package/install:\n\t@echo PRIVATE-PACKAGE-STDOUT\n"
+                "\t@echo PRIVATE-PACKAGE-STDERR >&2\n"
+                "\t@echo 'ERROR: unable to select packages:' >&2\n\t@exit 7\n")
+            result = subprocess.run(["make", "-j4", "NATIVE=" + str(src), "BUILD_LOG_DIR=" + str(root / "logs"),
+                                     mod.INSTALL_SELECT, "world"], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn(b"PRIVATE-", result.stdout)
+            with (root / "logs" / mod.INSTALL_REL).open("rb") as stream:
+                raw = stream.read()
+                self.assertIn(b"PRIVATE-PACKAGE-STDOUT", raw)
+                self.assertIn(b"PRIVATE-PACKAGE-STDERR", raw)
+                self.assertIn(b"Error 7", raw)
+                self.assertNotIn(b"OTHER-PRIVATE", raw)
+                self.assertEqual(mod.install_summaries(stream, set()), ["APK solver could not select packages"])
+            self.assertFalse((root / "staging/stamp/.package_install").exists())
+
+    @unittest.skipUnless(os.getenv("LEDE_PACKAGE_INSTALL_SOURCE"), "set pinned package/install source")
+    def test_actual_install_guard_and_modified_source_rejected(self):
+        src = Path(os.environ["LEDE_PACKAGE_INSTALL_SOURCE"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in mod.INSTALL_RULES:
+                dest = root / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                source = src / ("package.Makefile" if name == "package/Makefile" else dest.name)
+                dest.write_bytes(source.read_bytes())
+            self.assertTrue(mod.install_capture_supported(root, root))
+            self.assertFalse(mod.install_capture_supported(root, root / "unsafe path"))
+            f = root / "package/Makefile"
+            f.write_bytes(f.read_bytes() + b"# changed\n")
+            self.assertFalse(mod.install_capture_supported(root, root))
+
+    @unittest.skipUnless(os.getenv("LEDE_APK_INSTALL_FIXTURES"), "set actual APK solver log fixture directory")
+    def test_actual_apk_install_log_replay(self):
+        root = Path(os.environ["LEDE_APK_INSTALL_FIXTURES"])
+        names = {"nginx-ssl", "nginx-ssl-util", "filebrowser", "luci-app-filebrowser"}
+        for filename, expected in (
+            ("repo2-1.4-r1/install.log", "APK breaks: nginx-ssl-util; nginx-ssl, nginx-ssl-util>=1.5-r1"),
+            ("repo2-2-r0/install.log", "APK breaks: nginx-ssl-util; nginx-ssl, nginx-ssl-util<2"),
+            ("ownership-repo/install.log", "APK file ownership conflict: luci-app-filebrowser / filebrowser"),
+        ):
+            with (root / filename).open("rb") as stream:
+                result = mod.install_summaries(stream, names)
+            self.assertIn(expected, result)
+            self.assertNotIn("fixture.conf", repr(result))
+        with (root / "repo2-1.6-r16/install.log").open("rb") as stream:
+            self.assertEqual(mod.install_summaries(stream, names), [])
+
     def test_bad_jobs(self):
         with self.assertRaises(ValueError), patch.object(mod.subprocess, "run") as run:
             mod.main("4 V=s")

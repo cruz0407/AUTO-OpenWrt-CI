@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run the normal parallel build once; retain just nginx/ssl's original stderr locally."""
+import hashlib
 from itertools import islice
 import os
 from pathlib import Path
@@ -14,6 +15,16 @@ import tempfile
 # this exact call enables native tee + pipefail; other package targets stay quiet.
 SELECT = 'BUILD_LOG=$(and $(filter package/feeds/packages/nginx,$(1)),$(filter compile,$(2)),$(filter ssl,$(4)))'
 REL = Path("package/feeds/packages/nginx/ssl/compile.txt")
+INSTALL_REL = Path("package-install.log")
+# Preserve LEDE's existing package/flags-install=-j1 (rootfs installation only).
+# The stampfile macro expands this in its recursive make recipe. Redirection and
+# V=s therefore affect only package/install, not world or package compilation.
+INSTALL_SELECT = 'package/flags-install=-j1 V=s >"$(BUILD_LOG_DIR)/package-install.log" 2>&1'
+INSTALL_RULES = {
+    "package/Makefile": "061d68d299eee83de3d52519af5a7f28a6b90ae129c2546b505d05400553d148",
+    "include/subdir.mk": "3896d8f3b9f95cd8ec3ff8283f475746c48c60137e422d3158d6b62f8ce7a513",
+    "include/verbose.mk": "204f7e7ffb07f151cec7b9c2c5dea7f3b1d4e6bec0e0715e5ed1f1a367a3fbc6",
+}
 # Emit fixed labels, not arbitrary compiler/source text, paths, environment or commands.
 CLASSES = (
     ("ssl modules require the openssl library.", "configure could not use OpenSSL"),
@@ -337,6 +348,181 @@ def packaging_evidence(root):
     return evidence
 
 
+def install_capture_supported(root, log_dir):
+    # The known recipe supplies the exact native -j1 flag and capture location.
+    # Unknown upstream rules or unsuitable paths must not change make behavior.
+    if not re.fullmatch(r"/[a-zA-Z0-9._/-]+", str(log_dir), re.ASCII):
+        return False
+    try:
+        for filename, expected in INSTALL_RULES.items():
+            path = root / filename
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+                return False
+            if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+                return False
+        return True
+    except OSError:
+        return False
+
+
+PACKAGE_NAME = rb"[a-z0-9][a-z0-9+_.-]{0,63}"
+PACKAGE_FIELD = re.compile(rb"^Package: (" + PACKAGE_NAME + rb")$")
+SELECTED_PACKAGE = re.compile(rb"^CONFIG_PACKAGE_(" + PACKAGE_NAME + rb")=y$")
+VERSION = r"[0-9]{1,8}(?:[.+][0-9]{1,8}){0,5}(?:-r[0-9]{1,8})?"
+CONSTRAINT = re.compile(r"^(?:>=|<=|=|>|<|~)" + VERSION + r"$")
+PKG_TOKEN = re.compile(r"[a-z0-9][a-z0-9+_.-]{0,95}(?:[<>=~]{1,2}[0-9][a-zA-Z0-9.+_~-]{0,47})?", re.ASCII)
+
+
+def metadata_lines(path, limit):
+    if path.is_symlink() or not path.is_file():
+        return []
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(limit + 1)
+        return data.splitlines() if len(data) <= limit else []
+    except OSError:
+        return []
+
+
+def install_package_names(root):
+    """Names validated against both the generated source declarations and build intent.
+
+    Do not print arbitrary text from logs or .config values. Exact public
+    package identifiers in .packageinfo can be named; ABI suffixes are only
+    admitted if also present in the native install list.
+    """
+    tmp = real_dirs(root, ("tmp",))
+    if tmp is None:
+        return set()
+    declared = {m[1].decode("ascii") for line in metadata_lines(tmp / ".packageinfo", 16 * 1024 * 1024)
+                if (m := PACKAGE_FIELD.fullmatch(line))}
+    if len(declared) > 20000:
+        return set()
+    selected = {m[1].decode("ascii") for line in metadata_lines(root / ".config", 2 * 1024 * 1024)
+                if (m := SELECTED_PACKAGE.fullmatch(line))}
+    allowed = set(declared)
+    for line in metadata_lines(tmp / "apk_install_list", 2 * 1024 * 1024):
+        for raw in line.split():
+            if not re.fullmatch(PACKAGE_NAME, raw):
+                continue
+            name = raw.decode("ascii")
+            if name in declared or name in selected:
+                allowed.add(name)
+                continue
+            # LEDE ABI package names can append a numeric suffix. Only expose
+            # the exact suffix when the base name is independently declared.
+            for size in range(1, min(13, len(name) - 1) + 1):
+                if name[:-size] in declared and re.fullmatch(r"-?[0-9]{1,12}", name[-size:]):
+                    allowed.add(name)
+                    break
+    return allowed
+
+
+def recognized_packages(line, allowed):
+    """Recognize actual package names and strictly numeric version constraints."""
+    names = []
+    for m in PKG_TOKEN.finditer(line):
+        # Never recover a token from a filesystem path or URL.
+        if m.start() and line[m.start() - 1] in "/:":
+            continue
+        token = m[0].rstrip(".,;")
+        plain = re.split(r"[<>=~]", token, maxsplit=1)[0]
+        constraint = token[len(plain):]
+        # APK renders package-version in relation and overwrite diagnostics.
+        name = plain if plain in allowed else ""
+        if not name:
+            for pos in range(len(plain) - 1, 0, -1):
+                if plain[pos] == "-" and plain[:pos] in allowed and re.fullmatch(VERSION, plain[pos + 1:]):
+                    name = plain[:pos]
+                    break
+        if name:
+            item = name + (constraint if CONSTRAINT.fullmatch(constraint) else "")
+            if item not in names:
+                names.append(item)
+        if len(names) >= 6:
+            break
+    return ", ".join(names) if names else "unclassified package identifier(s)"
+
+
+def install_summaries(stream, allowed):
+    """Bounded classification of the one private package/install invocation."""
+    start = max(0, stream.seek(0, 2) - MAX_BYTES)
+    stream.seek(start)
+    lines = stream.read(MAX_BYTES).split(b"\n")[bool(start):]
+    found = []
+    subject = ""
+    saw_error = False
+
+    def add(message):
+        if message not in found and len(found) < 12:
+            found.append(message)
+
+    for raw in lines:
+        if len(raw) > 4096:
+            raw = raw[:2048] + b" " + raw[-2048:]
+        line = SGR.sub(b"", raw).decode("utf-8", "replace")
+        lower = line.lower()
+        if MAKE_FAILURE.match(raw) or re.match(r"^error:", lower):
+            saw_error = True
+        # The native APK solver prints indented relation groups after its
+        # explicit failure header. Nothing outside those groups is copied.
+        if lower.startswith("error: unable to select packages:"):
+            add("APK solver could not select packages")
+            continue
+        if "APK solver could not select packages" in found:
+            header = re.fullmatch(r"  ([^:]{1,180}):", line)
+            if header:
+                subject = recognized_packages(header[1], allowed)
+                if "(no such package)" in lower:
+                    add("APK missing package: " + subject)
+                continue
+            relation = re.match(r"^\s{4,}(breaks|satisfies|required by|conflicts):\s+(.{1,2048})$", line)
+            if relation:
+                values = recognized_packages(relation[2], allowed)
+                add("APK " + relation[1] + ": " + (subject + "; " if subject else "") + values)
+                continue
+        if lower.startswith("error:") and "trying to overwrite" in lower and "owned by" in lower:
+            first, sep, rest = lower.partition(": trying to overwrite")
+            owner = rest.rpartition(" owned by ")[2]
+            if sep:
+                add("APK file ownership conflict: " + recognized_packages(first, allowed) +
+                    " / " + recognized_packages(owner, allowed))
+            continue
+        postinst = re.search(r"postinst script (.{1,512}) has failed with exit code ([0-9]{1,3})", line)
+        if postinst:
+            saw_error = True
+            # Only basename can identify an actual package; the path is private.
+            basename = postinst[1].rsplit("/", 1)[-1].split(".post", 1)[0]
+            add("rootfs package post-install script failed: " + recognized_packages(basename, allowed) +
+                "; exit code " + postinst[2])
+            continue
+        if lower.startswith("error:"):
+            if "signature" in lower or "untrusted" in lower:
+                add("APK repository/package signature check failed")
+            elif "package mentioned in index not found" in lower:
+                add("APK indexed package file unavailable: " + recognized_packages(line, allowed))
+            elif "dependency format is invalid" in lower:
+                add("APK dependency metadata rejected")
+            elif "no such package" in lower:
+                add("APK missing package: " + recognized_packages(line, allowed))
+            elif "unable to" in lower or "failed" in lower:
+                add("APK or rootfs operation failed")
+            else:
+                add("APK or rootfs reported an error")
+            continue
+        if re.match(r"^(?:tar|gzip|cp|mv|chmod|rm|mkdir):", lower) and re.search(
+                r"error|failed|cannot|no such file|permission denied|not found", lower):
+            saw_error = True
+            add("rootfs file/archive operation failed")
+    if not saw_error:
+        return []
+    if not found:
+        found.append("package/install failed; no recognized diagnostic in retained window")
+    if start and len(found) < 12:
+        found.append("package/install diagnostic log exceeded retained window")
+    return found
+
+
 def main(jobs):
     if not re.fullmatch(r"[1-9][0-9]{0,3}", jobs):
         raise ValueError("invalid parallel job count")
@@ -347,8 +533,11 @@ def main(jobs):
         if result.returncode == 0 and re.fullmatch(rb"[0-9a-f]{40}", pin):
             print(f"R66S LEDE {label} commit: {pin.decode('ascii')}", flush=True)
     with tempfile.TemporaryDirectory(prefix="r66s-nginx-", dir=os.environ.get("RUNNER_TEMP")) as tmp:
-        rc = subprocess.run(["make", "CCACHE_COMPILERCHECK=content", "-j" + jobs,
-                             "BUILD_LOG_DIR=" + tmp, SELECT]).returncode
+        args = ["make", "CCACHE_COMPILERCHECK=content", "-j" + jobs, "BUILD_LOG_DIR=" + tmp, SELECT]
+        install_capture = install_capture_supported(Path.cwd(), Path(tmp))
+        if install_capture:
+            args.append(INSTALL_SELECT)
+        rc = subprocess.run(args).returncode
         if rc:
             # Diagnostic errors must not replace the original build exit status.
             try:
@@ -367,6 +556,17 @@ def main(jobs):
                 pass  # A different package can fail before nginx is reached.
             except OSError:
                 print("R66S LEDE nginx/ssl: diagnostic unavailable", flush=True)
+            if install_capture:
+                try:
+                    with (Path(tmp) / INSTALL_REL).open("rb") as stream:
+                        for msg in install_summaries(stream, install_package_names(Path.cwd())):
+                            print("R66S LEDE package/install: " + msg, flush=True)
+                except FileNotFoundError:
+                    pass  # Install was not reached.
+                except OSError:
+                    print("R66S LEDE package/install: diagnostic unavailable", flush=True)
+            else:
+                print("R66S LEDE package/install: scoped capture unavailable (upstream rules differ)", flush=True)
         return rc if rc >= 0 else 128 - rc
 
 
