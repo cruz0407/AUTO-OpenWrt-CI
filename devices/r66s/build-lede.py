@@ -526,6 +526,15 @@ def install_summaries(stream, allowed):
 def main(jobs):
     if not re.fullmatch(r"[1-9][0-9]{0,3}", jobs):
         raise ValueError("invalid parallel job count")
+    # The configure step repaired active feed ownership before defconfig.
+    # Verify the *effective* native package metadata and selection before
+    # spending hours compiling an APK image.
+    config = Path(".config")
+    if config.is_file() and "CONFIG_USE_APK=y" in config.read_text().splitlines():
+        helper = Path(__file__).resolve().parents[2] / "diy_part/immortalwrt_diy/fix-file-ownership.py"
+        verify = subprocess.run([sys.executable, str(helper), "verify"], check=False)
+        if verify.returncode:
+            return verify.returncode if verify.returncode >= 0 else 128 - verify.returncode
     for label, path in (("source", "."), ("packages", "feeds/packages")):
         result = subprocess.run(["git", "-C", path, "rev-parse", "--verify", "HEAD"],
                                 capture_output=True, check=False)

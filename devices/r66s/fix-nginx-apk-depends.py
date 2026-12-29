@@ -2,12 +2,17 @@
 """Preserve nginx's two-sided version constraints in LEDE APK packaging."""
 import hashlib
 from pathlib import Path
+import subprocess
+import sys
 
 
 # Pinned nginx 1.21.3-1 recipe, identical at packages b34493f and 5329ac8.
 # Refuse to rewrite a different upstream recipe without rechecking it.
 ORIGINAL_SHA256 = "8c52af7b0a2cc834267cec53d22130c8f9c9afd394ca9f2048941ed256c4a6d7"
 RECIPE = Path("feeds/packages/net/nginx/Makefile")
+# Reuse the previously tested APK ownership repair. The workflow invokes this
+# entrypoint only for R66S LEDE, before defconfig and the source fingerprint.
+OWNERSHIP_REPAIR = Path(__file__).resolve().parents[2] / "diy_part/immortalwrt_diy/fix-file-ownership.py"
 UTILS = (
     b"nginx-ssl-util$(if $(CONFIG_NGINX_PCRE),,-nopcre)",
     b"nginx-ssl-util",
@@ -54,6 +59,10 @@ def main():
         print("nginx APK dependency repair: preserve both version bounds")
     else:
         print("nginx APK dependency repair: already fixed")
+    # R66S LEDE uses the same Kenzo/official backend source arrangement as
+    # ImmortalWrt. Apply the shared, guarded ownership/service repair before
+    # native package metadata is generated, without altering the x86 builds.
+    subprocess.run([sys.executable, str(OWNERSHIP_REPAIR)], check=True)
 
 
 if __name__ == "__main__":
