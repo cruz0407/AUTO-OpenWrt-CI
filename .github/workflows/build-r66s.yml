@@ -54,6 +54,8 @@ jobs:
           if [[ "$DISTRO" == immortalwrt ]]; then
             python3 ../diy_part/immortalwrt_diy/fix-luci-apk-versions.py
             python3 ../diy_part/immortalwrt_diy/fix-file-ownership.py
+          elif [[ "$DISTRO" == lede ]]; then
+            python3 ../devices/r66s/fix-nginx-apk-depends.py
           fi
           sed -i 's/GOTOOLCHAIN=local/GOTOOLCHAIN=auto/' feeds/packages/lang/golang/golang-package.mk
           grep -q GOTOOLCHAIN=auto feeds/packages/lang/golang/golang-package.mk
