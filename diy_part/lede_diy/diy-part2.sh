@@ -7,6 +7,15 @@ echo "=========================================="
 echo "  LEDE DIY Part2: 配置定制"
 echo "=========================================="
 
+# Only the x86 LEDE 1.8.10 recipe audited at 326cb330 gets this mirror.
+# Keep kernel.org first and preserve LEDE's archive name, hash and downloader.
+erofs_recipe=tools/erofs-utils/Makefile
+if [ -f "$erofs_recipe" ] && [ ! -L "$erofs_recipe" ] &&
+   [ "$(sha256sum "$erofs_recipe" | cut -d' ' -f1)" = e3beb23de32a402c41c66b5d9d7bb797e12f509ac97f78b772e7dd892594fafd ]; then
+  sed -i '/^PKG_SOURCE_URL=/s|$| https://sources.buildroot.net/erofs-utils/|' "$erofs_recipe" || exit 1
+  echo "✓ erofs-utils 1.8.10: 已添加 Buildroot 源码镜像作为备用"
+fi
+
 # Go 软件包可按 go.mod 要求升级构建用工具链。
 go_package_mk=feeds/packages/lang/golang/golang-package.mk
 sed -i 's/GOTOOLCHAIN=local/GOTOOLCHAIN=auto/' "$go_package_mk" || exit 1
