@@ -9,16 +9,27 @@ def sh(*args, cwd=None, ok=True):
     return subprocess.run(args, cwd=cwd, text=True, capture_output=True, check=ok)
 
 with tempfile.TemporaryDirectory() as temp:
-    t = Path(temp)
-    sh('git', 'init', '-q', str(t))
+    sandbox = Path(temp)
+    t = sandbox / 'feeds/small'
     patch = str(assets / 'isolate.patch')
     files = re.findall(r'^diff --git a/(\S+) b/',Path(patch).read_text(), re.M)
+    for pkg in ('clashoo', 'luci-app-clashoo', 'luci-app-fchomo'):
+        shutil.copytree(feed/pkg, t/pkg, symlinks=True)
+        link = sandbox / 'package/feeds/small' / pkg
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(t/pkg, target_is_directory=True)
     for f in files:
-        p=t/f; p.parent.mkdir(parents=True,exist_ok=True)
-        p.write_text(sh('git','-C',str(feed),'show','HEAD:'+f).stdout)
-    sh('git','apply','--check',patch,cwd=t)
-    sh('git','apply',patch,cwd=t)
+        p=t/f
+        p.write_bytes(subprocess.check_output(['git','-C',str(feed),'show','HEAD:'+f]))
+    script = sandbox / 'scripts/feeds'
+    script.parent.mkdir()
+    script.write_text('#!/bin/sh\n[ "$*" = "update -i small" ]\n')
+    script.chmod(0o755)
+    sh('bash',str(assets/'setup.sh'),cwd=sandbox)
     sh('git','apply','--reverse','--check',patch,cwd=t)
+    first = {f:(t/f).read_bytes() for f in files}
+    sh('bash',str(assets/'setup.sh'),cwd=sandbox)
+    assert first == {f:(t/f).read_bytes() for f in files}
     for f in files:
         if 'init.d' in f or f.endswith('.sh'): sh('sh','-n',str(t/f))
     m=(t/'clashoo/Makefile').read_text()
@@ -35,16 +46,19 @@ with tempfile.TemporaryDirectory() as temp:
         'INSTALL_DATA=install -m644','CP=cp -a','RM=rm -f',
         'define GoPackage/Package/Install/Bin','mkdir -p $(1)/usr/bin; touch $(1)/usr/bin/mihomo','endef',
         'define install_test',stanza,'endef','all:','\t$(call install_test,'+str(stage)+')',''])
-    mk=t/'stage.mk';mk.write_text(recipe); sh('make','-f',str(mk),cwd=feed/'clashoo')
+    mk=t/'stage.mk';mk.write_text(recipe); sh('make','-f',str(mk),cwd=t/'clashoo')
     assert (stage/'usr/libexec/clashoo/mihomo-stable').is_file()
     assert not list((stage/'usr/bin').iterdir())
-    assert (stage/'etc/init.d/clashoo').is_file()
-    pkg=t/'frontend';shutil.copytree(feed/'luci-app-fchomo',pkg,symlinks=True)
-    shutil.copy2(assets/'md5-lite.min.js',pkg);shutil.copy2(assets/'LICENSE.txt',pkg/'js-md5-LICENSE.txt')
+    assert (stage/'etc/init.d/clashoo').read_bytes()==(t/'clashoo/files/etc/init.d/clashoo').read_bytes()
+    pkg=t/'luci-app-fchomo'
+    prepare=(pkg/'Makefile').read_text()
+    assert 'PKG_UNPACK=/usr/bin/python3' in prepare
+    assert 'HM_MD5_LINK' not in prepare and 'Build/Prepare/luci-app-fchomo' not in prepare
     build=t/'build';shutil.copytree(pkg/'htdocs',build/'htdocs',symlinks=True)
     sh(sys.executable,str(assets/'prepare-assets.py'),str(pkg),str(build))
     js=build/'htdocs/luci-static/resources/fchomo/md5.js'
     assert js.is_file() and not js.is_symlink() and js.read_bytes()==(assets/'md5-lite.min.js').read_bytes()
+    assert (js.parent/'js-md5-LICENSE.txt').read_bytes()==(assets/'LICENSE.txt').read_bytes()
     page=(build/'htdocs/luci-static/resources/fchomo.js').read_text()
     assert any(b'<article>' in gzip.decompress(base64.b64decode(v)) for v in re.findall(r"'(H4sI[A-Za-z0-9+/=]+)'",page))
     assert 'c2hhcmstdGFpa28uZ2lm' not in page
