@@ -48,6 +48,15 @@ CMAKE_PFX_SOURCE = "dl/cmake-4.2.0.tar.gz"
 CMAKE_PFX_MEMBER = "cmake-4.2.0/Templates/Windows/Windows_TemporaryKey.pfx"
 CMAKE_PFX_SOURCE_SHA256 = "4104e94657d247c811cb29985405a360b78130b5d51e7f6daceb2447830bd579"
 
+# LEDE 326cb330 builds CMake 3.31.5, which installs the same Windows-only
+# template into share/cmake-3.31. Verified against its pinned source archive
+# and the actual native CMake-generated install rule. Omit only this file
+# on base save; all other PFX names and restore/full checks stay unchanged.
+LEDE_CMAKE_PFX_PATH = "staging_dir/host/share/cmake-3.31/Templates/Windows/Windows_TemporaryKey.pfx"
+LEDE_CMAKE_PFX_SOURCE = "dl/cmake-3.31.5.tar.gz"
+LEDE_CMAKE_PFX_MEMBER = "cmake-3.31.5/Templates/Windows/Windows_TemporaryKey.pfx"
+LEDE_CMAKE_PFX_SOURCE_SHA256 = "66fb53a145648be56b46fa9e8ccade3a4d0dfc92e401e52ce76bdad1fea43d27"
+
 
 def read_single_regular_file(root, path, limit):
     # The path is a fixed, root-relative constant. Check each ancestor
@@ -70,19 +79,23 @@ def read_single_regular_file(root, path, limit):
 
 
 def verified_cmake_pfx_omission(root, relative):
-    if relative != CMAKE_PFX_PATH:
+    if relative == CMAKE_PFX_PATH:
+        source_name, source_hash, member_name = CMAKE_PFX_SOURCE, CMAKE_PFX_SOURCE_SHA256, CMAKE_PFX_MEMBER
+    elif relative == LEDE_CMAKE_PFX_PATH:
+        source_name, source_hash, member_name = LEDE_CMAKE_PFX_SOURCE, LEDE_CMAKE_PFX_SOURCE_SHA256, LEDE_CMAKE_PFX_MEMBER
+    else:
         return False
-    path, source = root / CMAKE_PFX_PATH, root / CMAKE_PFX_SOURCE
+    path, source = root / relative, root / source_name
     try:
         # Bound both file inputs; the approved archive is under 12 MiB.
         candidate = read_single_regular_file(root, path, 1024 * 1024)
         # Verify the exact archive bytes, then parse those same bytes in
         # memory. Never extract untrusted paths or report rejected contents.
         source_bytes = read_single_regular_file(root, source, 32 * 1024 * 1024)
-        if hashlib.sha256(source_bytes).hexdigest() != CMAKE_PFX_SOURCE_SHA256:
+        if hashlib.sha256(source_bytes).hexdigest() != source_hash:
             return False
         with tarfile.open(fileobj=io.BytesIO(source_bytes), mode="r:gz") as archive:
-            members = [m for m in archive.getmembers() if m.name == CMAKE_PFX_MEMBER]
+            members = [m for m in archive.getmembers() if m.name == member_name]
             if len(members) != 1 or not members[0].isfile() or members[0].size != len(candidate):
                 return False
             stream = archive.extractfile(members[0])

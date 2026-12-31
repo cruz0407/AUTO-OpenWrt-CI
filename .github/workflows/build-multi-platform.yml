@@ -49,6 +49,12 @@ jobs:
       packages: write
 
     steps:
+      - name: Record trusted LEDE build deadline
+        if: matrix.value.PLATFORM == 'lede' && env.CACHE_ALLOWED == 'true'
+        # Leave 17 minutes before the hosted runner's six-hour limit for
+        # process cleanup, verified compiler checkpoint and normal teardown.
+        run: echo "LEDE_FIRMWARE_DEADLINE=$(( $(date +%s) + 5*3600 + 43*60 ))" >> "$GITHUB_ENV"
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -195,11 +201,22 @@ jobs:
           key: cc-v2-${{ steps.keys.outputs.ccache_key }}-${{ steps.keys.outputs.build_key }}
           restore-keys: |
             cc-v2-${{ steps.keys.outputs.ccache_key }}-
+            ${{ matrix.value.PLATFORM == 'lede' && format('cc-v2-failed-{0}-{1}-', steps.keys.outputs.ccache_key, steps.keys.outputs.build_key) || '' }}
+            ${{ matrix.value.PLATFORM == 'lede' && format('cc-v2-failed-{0}-', steps.keys.outputs.ccache_key) || '' }}
 
       - name: Initialize compiler cache counters
         id: cc_init
         working-directory: openwrt
-        run: bash ../compile_script/compiler-cache.sh init
+        run: |
+          if [[ '${{ matrix.value.PLATFORM }}' == lede && "${CACHE_ALLOWED:-false}" == true && -n "${LEDE_FIRMWARE_DEADLINE:-}" ]]; then
+            # Keep interrupted compiler scratch/lock state out of the
+            # persistent cache inventory, as in the R66S checkpoint.
+            if cache_tmp=$(mktemp -d "$RUNNER_TEMP/lede-ccache-XXXXXX"); then
+              export CCACHE_TEMPDIR="$cache_tmp"
+              printf 'CCACHE_TEMPDIR=%s\n' "$CCACHE_TEMPDIR" >> "$GITHUB_ENV"
+            fi
+          fi
+          bash ../compile_script/compiler-cache.sh init
 
       - name: Compile tools & toolchain (base)
         run: |
@@ -217,11 +234,14 @@ jobs:
             --key '${{ steps.keys.outputs.base_key }}' --kind base --run "$GITHUB_RUN_NUMBER" --attempt "$GITHUB_RUN_ATTEMPT"
 
       - name: Compile firmware
+        id: firmware
         run: |
           cd openwrt
           echo "$(nproc) thread build — ${{ matrix.value.RELEASE_PREFIX }} ${{ matrix.value.CONFIG_NAME }}"
           set -o pipefail
-          if ! make CCACHE_COMPILERCHECK=content -j$(nproc) 2>&1 | perl -nE 'BEGIN{$|=1; $t0=time} $t=time; printf "[%5ds] %s", $t-$t0, $_'; then
+          if [[ '${{ matrix.value.PLATFORM }}' == lede && "${CACHE_ALLOWED:-false}" == true && -n "${LEDE_FIRMWARE_DEADLINE:-}" ]]; then
+            python3 ../compile_script/lede-firmware-budget.py "$LEDE_FIRMWARE_DEADLINE" "$(nproc)" 2>&1 | perl -nE 'BEGIN{$|=1; $t0=time} $t=time; printf "[%5ds] %s", $t-$t0, $_'
+          elif ! make CCACHE_COMPILERCHECK=content -j$(nproc) 2>&1 | perl -nE 'BEGIN{$|=1; $t0=time} $t=time; printf "[%5ds] %s", $t-$t0, $_'; then
             echo "::warning::Parallel firmware build failed; retrying with one thread and verbose output (original failure above)."
             make CCACHE_COMPILERCHECK=content -j1 V=s
           fi
@@ -232,6 +252,27 @@ jobs:
         continue-on-error: true
         working-directory: openwrt
         run: bash ../compile_script/compiler-cache.sh stats
+
+      # A deadline failure never publishes firmware. The cache contains only
+      # native self-contained compiler entries from the trusted build; validate
+      # the exact R66S-reviewed formats before saving. Keep the completed
+      # success-cache namespace and its restore priority unchanged.
+      - name: Check incomplete LEDE compiler cache
+        if: failure() && !cancelled() && matrix.value.PLATFORM == 'lede' && env.CACHE_ALLOWED == 'true' && steps.normalized.outcome == 'success' && steps.cc_init.outcome == 'success' && steps.firmware.outcome == 'failure' && steps.firmware.outputs.checkpoint_safe == 'true' && steps.cc_restore.outputs.cache-hit != 'true'
+        id: cc_failed_check
+        continue-on-error: true
+        timeout-minutes: 9
+        working-directory: openwrt
+        run: python3 ../devices/r66s/validate-ccache.py
+
+      - name: Preserve incomplete LEDE compiler objects
+        if: failure() && !cancelled() && steps.cc_failed_check.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/cache/save@v4
+        with:
+          path: openwrt/.ccache
+          key: cc-v2-failed-${{ steps.keys.outputs.ccache_key }}-${{ steps.keys.outputs.build_key }}-${{ github.run_id }}-a${{ github.run_attempt }}
 
       - name: Organize firmware
         id: organize

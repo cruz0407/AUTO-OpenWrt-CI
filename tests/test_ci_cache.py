@@ -185,12 +185,15 @@ class CacheTest(unittest.TestCase):
         self.assertFalse((self.live/cache.PUBLIC_CA_PATH).exists())
         self.assertTrue((self.live/"staging_dir/host/preflight").is_file())
 
-    def cmake_fixture(self, *, duplicate=False, member_type=tarfile.REGTYPE):
-        path = file(self.root, cache.CMAKE_PFX_PATH, "reviewed public fixture")
-        source = self.root/cache.CMAKE_PFX_SOURCE
+    def cmake_fixture(self, *, duplicate=False, member_type=tarfile.REGTYPE, lede=False):
+        path_name = cache.LEDE_CMAKE_PFX_PATH if lede else cache.CMAKE_PFX_PATH
+        source_name = cache.LEDE_CMAKE_PFX_SOURCE if lede else cache.CMAKE_PFX_SOURCE
+        member_name = cache.LEDE_CMAKE_PFX_MEMBER if lede else cache.CMAKE_PFX_MEMBER
+        path = file(self.root, path_name, "reviewed public fixture")
+        source = self.root/source_name
         with tarfile.open(source, "w:gz") as archive:
             for _ in range(2 if duplicate else 1):
-                member = tarfile.TarInfo(cache.CMAKE_PFX_MEMBER)
+                member = tarfile.TarInfo(member_name)
                 member.type = member_type
                 if member_type == tarfile.REGTYPE:
                     data = path.read_bytes()
@@ -295,6 +298,55 @@ class CacheTest(unittest.TestCase):
                 self.restore("base")
         self.assertTrue((self.live/"staging_dir/host/preflight").is_file())
         self.assertFalse((self.live/cache.CMAKE_PFX_PATH).exists())
+
+    def test_lede_cmake_template_base_only_and_exact_binding(self):
+        path, source = self.cmake_fixture(lede=True)
+        with self.assertRaisesRegex(ValueError, "staging:host:P05"):
+            self.pack("base")
+        with patch.object(cache, "LEDE_CMAKE_PFX_SOURCE_SHA256", cache.hash_file(source)):
+            with self.assertRaisesRegex(ValueError, "staging:host:P05"):
+                self.pack("full")
+            path.write_text("tampered")
+            with self.assertRaisesRegex(ValueError, "staging:host:P05"):
+                self.pack("base")
+            path.write_text("reviewed public fixture")
+            foreign = file(self.root, "staging_dir/host/private/SENTINEL.pfx", path.read_text())
+            with self.assertRaisesRegex(ValueError, "staging:host:P05") as err:
+                self.pack("base")
+            self.assertNotIn("SENTINEL", str(err.exception))
+            foreign.unlink()
+            alias = path.with_name("innocent.txt")
+            os.link(path, alias)
+            with self.assertRaisesRegex(ValueError, "excluded file has hard-link aliases"):
+                self.pack("base")
+            alias.unlink()
+            path.rename(alias)
+            path.symlink_to(alias)
+            with self.assertRaisesRegex(ValueError, "staging:host:P05"):
+                self.pack("base")
+            path.unlink()
+            alias.rename(path)
+            self.assertFalse(any(self.out.iterdir()))
+            self.pack("base")
+            self.restore("base")
+        self.assertTrue(path.is_file())
+        self.assertFalse((self.live/cache.LEDE_CMAKE_PFX_PATH).exists())
+        self.assertTrue((self.live/"staging_dir/host/bin/make").is_file())
+        self.assertFalse((self.live/"dl").exists())
+
+    def test_restore_never_allows_even_reviewed_lede_cmake_pfx(self):
+        _, source = self.cmake_fixture(lede=True)
+        with patch.object(cache, "LEDE_CMAKE_PFX_SOURCE_SHA256", cache.hash_file(source)):
+            def malicious_exclusions(root, roots, *, base_save=False):
+                return [x for x in original(root, roots, base_save=base_save)
+                        if x != "--exclude=*.pfx"]
+            original = cache.cache_exclusions
+            with patch.object(cache, "cache_exclusions", malicious_exclusions):
+                self.pack("base")
+            with self.assertRaisesRegex(ValueError, "staging:host:P05"):
+                self.restore("base")
+        self.assertTrue((self.live/"staging_dir/host/preflight").is_file())
+        self.assertFalse((self.live/cache.LEDE_CMAKE_PFX_PATH).exists())
 
     def test_base_only(self):
         self.pack("base")
