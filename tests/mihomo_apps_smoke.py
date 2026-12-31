@@ -55,7 +55,15 @@ with tempfile.TemporaryDirectory() as temp:
     assert 'PKG_UNPACK=/usr/bin/python3' in prepare
     assert 'HM_MD5_LINK' not in prepare and 'Build/Prepare/luci-app-fchomo' not in prepare
     build=t/'build';shutil.copytree(pkg/'htdocs',build/'htdocs',symlinks=True)
-    sh(sys.executable,str(assets/'prepare-assets.py'),str(pkg),str(build))
+    # Execute the real patched Makefile's PKG_UNPACK expansion, rather
+    # than directly invoking a guessed Python command. Only the generic
+    # OpenWrt prepare wrapper is substituted for this local stage.
+    unpack_line = re.findall(r'^PKG_UNPACK=.*$', prepare, re.M)
+    assert len(unpack_line) == 1
+    prep_make = t/'prepare-test.mk'
+    prep_make.write_text('PKG_NAME:=luci-app-fchomo\nPKG_BUILD_DIR:=' + str(build) + '\n' +
+                         unpack_line[0] + '\nall:\n\t$(PKG_UNPACK)\n')
+    sh('make','-f',str(prep_make),cwd=pkg)
     js=build/'htdocs/luci-static/resources/fchomo/md5.js'
     assert js.is_file() and not js.is_symlink() and js.read_bytes()==(assets/'md5-lite.min.js').read_bytes()
     assert (js.parent/'js-md5-LICENSE.txt').read_bytes()==(assets/'LICENSE.txt').read_bytes()
