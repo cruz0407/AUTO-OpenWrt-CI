@@ -5,7 +5,7 @@ on:
     - cron: '37 19 * * *'
   push:
     branches: [master]
-    paths: ['devices/r66s/**', '.github/workflows/build-r66s.yml']
+    paths: ['devices/r66s/**', 'diy_part/mihomo/**', '.github/workflows/build-r66s.yml']
 permissions:
   contents: read
 jobs:

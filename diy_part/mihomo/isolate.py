@@ -124,6 +124,64 @@ def clashoo_patch(patch):
     return "".join(s for s in sections if not s.startswith(HEADER))
 
 
+# Only the reviewed 1.34 RPC layout may use a different last context line.
+# A backend-only release existed briefly before its matching LuCI package.
+# Pin the specific executable files that implement its new selection,
+# download and staging paths, not release metadata or unrelated packages.
+RPC = "luci-app-clashoo/root/usr/share/rpcd/ucode/luci.clashoo"
+INIT = "clashoo/files/etc/init.d/clashoo"
+SHARE = "clashoo/files/usr/share/clashoo/"
+CONCORD_FILES = {
+    INIT: ("a5a5afdfb926b26b120fcfab4aab3b8e4412dc6b0a41b6413160c3df3fcc3f8b",
+           "064c9ba8297333024f1b748e9979e9a16b1ab36d591790342ae6515a7791bc31"),
+    SHARE + "update/core_download.sh": ("82509c8b77a720b0f3c17eba58d939155b36e93610190f5d0af90fb2bc7b65e1",
+                                        "44f0d5685d66f8eed88b613b46ada94e5fcdeddd13e066155d63e1aa0b7dc1fc"),
+    SHARE + "update/component_update.sh": ("5d7ff6af16ec237d67bd2d7881ad5d70512da2af1c7f4638650c575c1e58b74c",
+                                           "a58a5bfa696c7ab6de56ba406fd01e7e22f2dd1ece6d66b1bbecd5da82045893"),
+    SHARE + "runtime/concord.sh": ("171db549eaf9c4fc986fef7a060393245c869b253891ab4b7749ff860585bd51",) * 2,
+    SHARE + "runtime/concord_stage.uc": ("df53ef4684177da14b123f96706838d888442fc5132561202f947e15ef9960c1",) * 2,
+}
+RPC_OLD = ("9b63e91697339faf94cae1ab20c9cf904b5e0c913ecbf20fcf3cb5d71802af82",
+           "9dacb98fec263eaf7c881dc38bca6c59452e77c623ca0b6f3ec7997574854d0a")
+RPC_CONCORD = ("79a12a67aa3788b17be566899ed780ab3b3cdff24ff44a3fbf98de7a1cd36be8",
+               "50d2dc8e6aae1d52cc567ad7d85190875a1ed7489dd029af58a7b562817a4072")
+
+
+def regular_source(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("unexpected Clashoo source file type: " + path.name)
+    return path.read_bytes()
+
+
+def variant_patch(feed, patch, already):
+    rpc = regular_source(feed / RPC)
+    init = regular_source(feed / INIT)
+    # Check both halves; a partially removed declaration must not cause a
+    # new backend to fall through to the legacy hunk. Patched legacy files
+    # also contain the YAML preflight path, which is not a backend marker.
+    if (b"CONCORD_BINARY" not in rpc and b"CONCORD_BIN" not in init
+            and not any((feed / (SHARE + "runtime") / name).is_symlink() or
+                        (feed / (SHARE + "runtime") / name).exists()
+                        for name in ("concord.sh", "concord_stage.uc"))):
+        return patch
+    for path, states in CONCORD_FILES.items():
+        if hashlib.sha256(regular_source(feed / path)).hexdigest() != states[already]:
+            raise ValueError("unreviewed Concord backend or partial isolation: " + path)
+    digest = hashlib.sha256(rpc).hexdigest()
+    if digest == RPC_OLD[already]:
+        return patch
+    if digest != RPC_CONCORD[already]:
+        raise ValueError("unreviewed Concord RPC or partial isolation")
+    old = " const SINGBOX_BIN_DIR = '/usr/share/clashoo/bin';\n"
+    new = " const CONCORD_BINARY = '/usr/share/clashoo/bin/concord';\n"
+    if patch.count(old) != 1 or rpc.count((new[1:] + old[1:]).encode()) != 1:
+        raise ValueError("unexpected Concord isolation hunk")
+    # Same hunk size and number of context lines. The two complete RPC
+    # fingerprints above bind the adjacent SINGBOX declaration as well.
+    return patch.replace(old, new)
+
+
 def git_apply(feed, patch, *args, capture=True):
     return subprocess.run(["git", "-C", str(feed), "apply", *args], input=patch.encode("utf-8"),
                           stdout=subprocess.PIPE if capture else None,
@@ -140,6 +198,7 @@ def isolate(feed, assets):
     original = p.read_bytes().decode("utf-8")
     prepared, already = normalize_recipe(original)
     clash = clashoo_patch((assets / "isolate.patch").read_bytes().decode("utf-8"))
+    clash = variant_patch(feed, clash, already)
     if already:
         if not git_apply(feed, clash, "--reverse", "--check"):
             raise ValueError("partial or unknown Mihomo isolation state")

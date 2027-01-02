@@ -15,6 +15,7 @@ class Workflow(unittest.TestCase):
     def test_release_and_matrix(self):
         wf = yaml.load((ROOT/".github/workflows/build-r66s.yml").read_text(), Loader=yaml.BaseLoader)
         self.assertTrue({"push","schedule","workflow_dispatch"} <= wf["on"].keys())
+        self.assertIn("diy_part/mihomo/**", wf["on"]["push"]["paths"])
         job = wf["jobs"]["firmware"]
         matrix = job["strategy"]["matrix"]["include"]
         self.assertEqual({p["distro"]: p["profile"] for p in matrix},

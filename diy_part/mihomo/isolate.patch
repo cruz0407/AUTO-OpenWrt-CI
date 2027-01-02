@@ -89,7 +89,7 @@ index 7c75584..7d5a4b8 100755
  
  START=99
  STOP=15
-@@ -194,20 +194,10 @@ cleanup_stale_core_nft() {
+@@ -194,20 +194,18 @@ cleanup_stale_core_nft() {
  }
  
  _core_candidates() {
@@ -108,7 +108,15 @@ index 7c75584..7d5a4b8 100755
 -	staged="${target}.$$"
 -	cp -f "$legacy" "$staged" 2>/dev/null && chmod 0755 "$staged" && mv -f "$staged" "$target"
 -}
-+selected_mihomo_binary() { _detect_selected_core; }
++selected_mihomo_binary() {
++	[ "${1:-}" = template ] || { _detect_selected_core; return $?; }
++	local core
++	core="$(_detect_selected_core)" || return 1
++	# Raw template YAML needs a private Mihomo validator. Concord's runtime
++	# validates staged JSON separately; do not touch its active candidate here.
++	[ "$core" != /usr/share/clashoo/bin/concord ] || core="$(_mihomo_stable_binary)" || return 1
++	[ -x "$core" ] && printf '%s\n' "$core"
++}
  
  _mihomo_stable_binary() {
  	local bundled=/usr/libexec/clashoo/mihomo-stable manual=/usr/share/clashoo/bin/mihomo-stable bundled_ver manual_ver
@@ -171,7 +179,7 @@ index 63be16c..1c9d5bd 100755
 -		break
 -	fi
 -done
-+core_bin="$(/etc/init.d/clashoo selected_mihomo_binary)" || { log "所选 Clashoo 内核未安装"; exit 1; }
++core_bin="$(/etc/init.d/clashoo selected_mihomo_binary template)" || { log "所选 Clashoo 内核未安装"; exit 1; }
  
  mkdir -p "$(dirname "$OUT_FILE")" >/dev/null 2>&1
  
@@ -210,7 +218,7 @@ index ab74b74..4b7e798 100755
  }
  
  function core_target_error(core, dcore) {
-@@ -3214,15 +3207,9 @@ system('rm -f ' + shell_quote(tmp_tpl));
+@@ -3214,15 +3207,17 @@ system('rm -f ' + shell_quote(tmp_tpl));
  	}
  
  	/* ── mihomo -t 预校验（搜所有 mihomo 变体）── */
@@ -222,6 +230,14 @@ index ab74b74..4b7e798 100755
 -		}
 -	}
 +	let _core_bin = find_binary_for_family('mihomo');
++	// Concord checks staged JSON. Validate raw YAML with private Mihomo only.
++	if (_core_bin == '/usr/share/clashoo/bin/concord' || (!_core_bin && get_core_channel('mihomo') == 'concord')) {
++		_core_bin = selected_mihomo_stable();
++		if (!_core_bin) {
++			system('rm -f ' + shell_quote(out_path));
++			return { success: false, error: 'validation_failed', message: '找不到私有 Mihomo 模板校验内核' };
++		}
++	}
  	if (_core_bin) {
 -		let _ret = system(_core_bin + " -t -d /etc/clashoo -f " + shell_quote(out_path) + " >/dev/null 2>/tmp/clashoo_tpl_verify.txt");
 +		let _ret = system(shell_quote(_core_bin) + " -t -d /etc/clashoo -f " + shell_quote(out_path) + " >/dev/null 2>/tmp/clashoo_tpl_verify.txt");

@@ -26,6 +26,15 @@ with tempfile.TemporaryDirectory() as temp:
     script.write_text('#!/bin/sh\n[ "$*" = "update -i small" ]\n')
     script.chmod(0o755)
     sh('bash',str(assets/'setup.sh'),cwd=sandbox)
+    # Independent reverse check: on 1.34 the exact private Concord anchor
+    # precedes the unchanged SINGBOX declaration. Never use --unidiff-zero.
+    if "const CONCORD_BINARY =" in (t/'luci-app-clashoo/root/usr/share/rpcd/ucode/luci.clashoo').read_text():
+        alt = sandbox/'reverse-concord.patch'
+        text = Path(patch).read_text()
+        anchor = " const SINGBOX_BIN_DIR = '/usr/share/clashoo/bin';\n"
+        assert text.count(anchor) == 1
+        alt.write_text(text.replace(anchor, " const CONCORD_BINARY = '/usr/share/clashoo/bin/concord';\n"))
+        patch = str(alt)
     sh('git','apply','--reverse','--check',patch,cwd=t)
     first = {f:(t/f).read_bytes() for f in files}
     sh('bash',str(assets/'setup.sh'),cwd=sandbox)
